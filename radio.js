@@ -1,7 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const { spawn, execFileSync } = require('child_process');
-const { Readable } = require('stream');
+const { Readable, PassThrough } = require('stream');
 const {
   joinVoiceChannel,
   createAudioPlayer,
@@ -122,6 +122,18 @@ function killFfmpeg(session) {
     } catch {}
     session.webStream = null;
   }
+  if (session.smoothIn) {
+    try {
+      session.smoothIn.destroy();
+    } catch {}
+    session.smoothIn = null;
+  }
+  if (session.smoothOut) {
+    try {
+      session.smoothOut.destroy();
+    } catch {}
+    session.smoothOut = null;
+  }
   if (session.ffmpeg) {
     try {
       const proc = session.ffmpeg;
@@ -198,18 +210,39 @@ async function spawnStreamResource(session) {
   const candidateUrls = [session.url, ...(session.fallbacks || [])].filter(Boolean);
   const isDirectHls = candidateUrls[0].toLowerCase().includes('.m3u8');
 
-  const volFactor = Math.max(0.1, Math.min(1.5, (session.volume || 80) / 100)).toFixed(2);
+  const volNum = Math.max(10, Math.min(150, Number(session.volume) || 100));
+  const volArgs = volNum !== 100 ? ['-af', `volume=${(volNum / 100).toFixed(2)}`] : [];
+
+  // Render Free (0.1 vCPU) için ultra düşük CPU + sıfır takılma (20ms OggOpus paketleri)
   const outputArgs = ffmpegHasLibopus
-    ? ['-vn', '-af', `volume=${volFactor}`, '-c:a', 'libopus', '-b:a', '96k', '-ar', '48000', '-ac', '2', '-f', 'ogg', 'pipe:1']
-    : ['-vn', '-af', `volume=${volFactor}`, '-f', 's16le', '-ar', '48000', '-ac', '2', 'pipe:1'];
+    ? [
+        '-vn',
+        ...volArgs,
+        '-c:a', 'libopus',
+        '-b:a', '64k',
+        '-compression_level', '0',
+        '-application', 'audio',
+        '-frame_duration', '20',
+        '-page_duration', '20000',
+        '-flush_packets', '1',
+        '-ar', '48000',
+        '-ac', '2',
+        '-f', 'ogg',
+        'pipe:1',
+      ]
+    : ['-vn', ...volArgs, '-f', 's16le', '-ar', '48000', '-ac', '2', 'pipe:1'];
   const streamType = ffmpegHasLibopus ? StreamType.OggOpus : StreamType.Raw;
 
   if (isDirectHls) {
-    const args = ['-loglevel', 'error', '-reconnect', '1', '-reconnect_streamed', '1', '-i', candidateUrls[0], ...outputArgs];
+    const args = ['-loglevel', 'error', '-threads', '1', '-reconnect', '1', '-reconnect_streamed', '1', '-i', candidateUrls[0], ...outputArgs];
     const proc = spawn(ffmpegPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
     session.ffmpeg = proc;
     attachFfmpegLogs(session, proc);
-    return createAudioResource(proc.stdout, { inputType: streamType });
+    const smoothOut = new PassThrough({ highWaterMark: 1 << 17 });
+    smoothOut.on('error', () => {});
+    session.smoothOut = smoothOut;
+    proc.stdout.pipe(smoothOut);
+    return createAudioResource(smoothOut, { inputType: streamType });
   }
 
   // Node'un kendi modern TLS/HTTPS motoruyla akışı aç -> FFmpeg'in stdin'ine (pipe:0) ver!
@@ -221,9 +254,9 @@ async function spawnStreamResource(session) {
   }
 
   const fmt = detectInputFormat(contentType, finalUrl);
-  console.log(`📡 Radyo akışı bağlandı (${session.stationName}): HTTP ${res.status} [${contentType || 'stream'}] -> format=${fmt || 'auto'}`);
+  console.log(`📡 Radyo akışı bağlandı (${session.stationName}): HTTP ${res.status} [${contentType || 'stream'}] -> format=${fmt || 'auto'} (low-cpu 64k opus)`);
 
-  const inputArgs = ['-loglevel', 'error'];
+  const inputArgs = ['-loglevel', 'error', '-threads', '1'];
   if (fmt && fmt !== 'hls') {
     inputArgs.push('-f', fmt);
   }
@@ -236,7 +269,11 @@ async function spawnStreamResource(session) {
   attachFfmpegLogs(session, proc);
 
   const nodeStream = Readable.fromWeb(res.body);
+  const smoothIn = new PassThrough({ highWaterMark: 1 << 18 }); // 256 KB giriş tamponu
+  const smoothOut = new PassThrough({ highWaterMark: 1 << 17 }); // 128 KB çıkış tamponu (takılma önleyici)
   session.webStream = nodeStream;
+  session.smoothIn = smoothIn;
+  session.smoothOut = smoothOut;
 
   nodeStream.on('error', (err) => {
     if (!session.stopped && !ac.signal.aborted) {
@@ -244,10 +281,14 @@ async function spawnStreamResource(session) {
       console.log(`⚠️ Radyo HTTP akışı kesildi (${session.stationName}): ${err.message}`);
     }
   });
+  smoothIn.on('error', () => {});
+  smoothOut.on('error', () => {});
   proc.stdin.on('error', () => {});
-  nodeStream.pipe(proc.stdin);
 
-  return createAudioResource(proc.stdout, { inputType: streamType });
+  nodeStream.pipe(smoothIn).pipe(proc.stdin);
+  proc.stdout.pipe(smoothOut);
+
+  return createAudioResource(smoothOut, { inputType: streamType });
 }
 
 function attachFfmpegLogs(session, proc) {
@@ -332,7 +373,7 @@ function stopSessionInternal(guildId, destroyConn = true) {
   }
 }
 
-async function startRadio({ guild, channel, stationKey, customUrl, volume = 80, onStateChange }) {
+async function startRadio({ guild, channel, stationKey, customUrl, volume = 100, onStateChange }) {
   const preset = stationKey ? RADIO_STATIONS[stationKey] : null;
   const streamUrl = (customUrl || preset?.url || RADIO_STATIONS.mydonose.url).trim();
   const fallbacks = customUrl ? [] : preset?.fallbacks || RADIO_STATIONS.mydonose.fallbacks || [];
@@ -352,7 +393,7 @@ async function startRadio({ guild, channel, stationKey, customUrl, volume = 80, 
     ? `📻 Özel Radyo (${parsedHost})`
     : preset?.name || RADIO_STATIONS.mydonose.name;
 
-  const safeVol = Math.max(10, Math.min(150, Number(volume) || 80));
+  const safeVol = Math.max(10, Math.min(150, Number(volume) || 100));
 
   // Önceki oturumu temiz kapat
   stopSessionInternal(guild.id, true);
@@ -381,6 +422,7 @@ async function startRadio({ guild, channel, stationKey, customUrl, volume = 80, 
   const player = createAudioPlayer({
     behaviors: {
       noSubscriber: NoSubscriberBehavior.Play,
+      maxMissedFrames: 100,
     },
   });
 
@@ -396,6 +438,8 @@ async function startRadio({ guild, channel, stationKey, customUrl, volume = 80, 
     player,
     ffmpeg: null,
     webStream: null,
+    smoothIn: null,
+    smoothOut: null,
     abortController: null,
     retryTimer: null,
     stableTimer: null,

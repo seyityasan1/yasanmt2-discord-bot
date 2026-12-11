@@ -292,7 +292,7 @@ const SLASH_COMMANDS = [
     .addIntegerOption((opt) =>
       opt
         .setName('ses')
-        .setDescription('Ses düzeyi % (10 - 150, varsayılan: 80)')
+        .setDescription('Ses düzeyi % (10 - 150, varsayılan: 100)')
         .setMinValue(10)
         .setMaxValue(150)
         .setRequired(false)
@@ -1356,7 +1356,7 @@ function attachListeners(client, hasMembersIntent) {
         const stationKey = interaction.options.getString('istasyon') || 'mydonose';
         const customUrl = (interaction.options.getString('link') || '').trim();
         const chosenCh = interaction.options.getChannel('kanal');
-        const volume = interaction.options.getInteger('ses') || 80;
+        const volume = interaction.options.getInteger('ses') || 100;
 
         await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
