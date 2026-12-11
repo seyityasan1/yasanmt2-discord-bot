@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: yasanmt2-discord-bot
+    runtime: node
+    region: frankfurt
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DISCORD_TOKEN
+        sync: false
+      - key: YOUTUBE_URL
+        value: https://youtube.com/@yasanmt2
+      - key: INSTAGRAM_HANDLE
+        value: yasanmt2
+      - key: INSTAGRAM_RSS_URL
+        sync: false
+      - key: CHECK_INTERVAL_MINUTES
+        value: "3"

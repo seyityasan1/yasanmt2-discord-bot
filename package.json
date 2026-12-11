@@ -1,0 +1,18 @@
+{
+  "name": "yasanmt2-discord-setup",
+  "version": "1.0.0",
+  "description": "YASAN MT2 Resmi Metin2 TR Kanal & Topluluk Discord Kurulum ve Canli Botu",
+  "main": "bot.js",
+  "type": "commonjs",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "setup": "node setup.js",
+    "start": "node bot.js"
+  },
+  "dependencies": {
+    "discord.js": "^14.27.0",
+    "dotenv": "^16.4.7"
+  }
+}
