@@ -1456,7 +1456,8 @@ function attachListeners(client, hasMembersIntent) {
               `🎚️ **Ses:** %${st.volume}\n` +
               `📡 **Bağlantı:** \`${st.voiceStatus}\` • **Oynatıcı:** \`${st.playerStatus}\`\n` +
               `⏱️ **Başlangıç:** <t:${startedUnix}:R>\n` +
-              `🔄 **Yeniden Bağlanma:** ${st.reconnectCount} kez`
+              `🔄 **Yeniden Bağlanma:** ${st.reconnectCount} kez` +
+              (st.lastError ? `\n⚠️ **Son Hata:** \`${st.lastError}\`` : '')
           )
           .setFooter({ text: 'YASAN MT2 • 7/24 Radyo' })
           .setTimestamp();

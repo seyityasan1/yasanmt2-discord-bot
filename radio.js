@@ -1,6 +1,7 @@
 const fs = require('fs');
 const path = require('path');
-const { spawn } = require('child_process');
+const { spawn, execFileSync } = require('child_process');
+const { Readable } = require('stream');
 const {
   joinVoiceChannel,
   createAudioPlayer,
@@ -23,6 +24,20 @@ try {
   // Sistem ffmpeg fallback
 }
 
+// FFmpeg ve libopus desteğini başlangıçta doğrula
+let ffmpegHasLibopus = false;
+try {
+  const encOut = execFileSync(ffmpegPath, ['-hide_banner', '-encoders'], {
+    encoding: 'utf8',
+    timeout: 5000,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  ffmpegHasLibopus = encOut.includes('libopus');
+  console.log(`🎛️ Radyo FFmpeg hazır: ${ffmpegPath} (libopus: ${ffmpegHasLibopus ? 'evet' : 'hayır -> PCM/opusscript'})`);
+} catch (err) {
+  console.log(`⚠️ Radyo FFmpeg kontrol uyarısı (${ffmpegPath}): ${err.message}`);
+}
+
 const DATA_DIR = path.join(__dirname, 'data');
 const RADIO_FILE = path.join(DATA_DIR, 'radio.json');
 
@@ -31,31 +46,41 @@ const RADIO_STATIONS = {
     key: 'mydonose',
     name: '📻 Radyo Mydonose',
     url: 'https://playerservices.streamtheworld.com/api/livestream-redirect/RADIO_MYDONOSE.mp3',
+    fallbacks: [
+      'https://playerservices.streamtheworld.com/api/livestream-redirect/RADIO_MYDONOSEAAC.aac',
+      'https://playerservices.streamtheworld.com/api/livestream-redirect/RADIO_MYDONOSE_SC',
+      'https://playerservices.streamtheworld.com/api/livestream-redirect/SC010_SO1AAC.aac',
+    ],
   },
   superfm: {
     key: 'superfm',
     name: '🎵 Süper FM',
     url: 'https://playerservices.streamtheworld.com/api/livestream-redirect/SUPER_FM.mp3',
+    fallbacks: ['https://playerservices.streamtheworld.com/api/livestream-redirect/SUPER_FMAAC.aac'],
   },
   metrofm: {
     key: 'metrofm',
     name: '🎧 Metro FM',
     url: 'https://playerservices.streamtheworld.com/api/livestream-redirect/METRO_FM.mp3',
+    fallbacks: ['https://playerservices.streamtheworld.com/api/livestream-redirect/METRO_FMAAC.aac'],
   },
   joyturk: {
     key: 'joyturk',
     name: '🎸 JoyTürk',
     url: 'https://playerservices.streamtheworld.com/api/livestream-redirect/JOY_TURK.mp3',
+    fallbacks: ['https://playerservices.streamtheworld.com/api/livestream-redirect/JOY_TURKAAC.aac'],
   },
   powerturk: {
     key: 'powerturk',
     name: '🔥 PowerTürk',
     url: 'https://live.powerapp.com.tr/powerturk/mpeg/icecast.audio',
+    fallbacks: [],
   },
   fenomen: {
     key: 'fenomen',
     name: '⚡ Radyo Fenomen',
     url: 'https://live.radyofenomen.com/fenomen/128/icecast.audio',
+    fallbacks: [],
   },
 };
 
@@ -84,18 +109,31 @@ function saveRadioConfig(config) {
 const sessions = new Map();
 
 function killFfmpeg(session) {
-  if (!session || !session.ffmpeg) return;
-  try {
-    const proc = session.ffmpeg;
-    session.ffmpeg = null;
-    proc.stdout?.removeAllListeners();
-    proc.stderr?.removeAllListeners();
-    proc.removeAllListeners();
-    if (!proc.killed) {
-      proc.kill('SIGKILL');
-    }
-  } catch {
-    // yoksay
+  if (!session) return;
+  if (session.abortController) {
+    try {
+      session.abortController.abort();
+    } catch {}
+    session.abortController = null;
+  }
+  if (session.webStream) {
+    try {
+      session.webStream.destroy();
+    } catch {}
+    session.webStream = null;
+  }
+  if (session.ffmpeg) {
+    try {
+      const proc = session.ffmpeg;
+      session.ffmpeg = null;
+      proc.stdin?.removeAllListeners();
+      proc.stdout?.removeAllListeners();
+      proc.stderr?.removeAllListeners();
+      proc.removeAllListeners();
+      if (!proc.killed) {
+        proc.kill('SIGKILL');
+      }
+    } catch {}
   }
 }
 
@@ -111,58 +149,143 @@ function clearTimers(session) {
   }
 }
 
-function spawnStreamResource(session) {
+function detectInputFormat(contentType, url) {
+  const ct = (contentType || '').toLowerCase();
+  const u = (url || '').toLowerCase();
+  if (ct.includes('mpegurl') || u.includes('.m3u8')) return 'hls';
+  if (ct.includes('mpeg') || u.includes('.mp3')) return 'mp3';
+  if (ct.includes('aac') || u.includes('.aac')) return 'aac';
+  if (ct.includes('ogg') || u.includes('.ogg')) return 'ogg';
+  return '';
+}
+
+async function openAudioStream(urls, abortController) {
+  let lastErr = null;
+  for (const candidateUrl of urls) {
+    try {
+      const res = await fetch(candidateUrl, {
+        signal: abortController.signal,
+        redirect: 'follow',
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+          Accept: '*/*',
+          'Icy-MetaData': '0',
+        },
+      });
+      if (!res.ok || !res.body) {
+        lastErr = new Error(`HTTP ${res.status} (${candidateUrl})`);
+        console.log(`⚠️ Radyo akış denemesi başarısız: ${lastErr.message}`);
+        continue;
+      }
+      const contentType = res.headers.get('content-type') || '';
+      return { res, finalUrl: res.url || candidateUrl, contentType };
+    } catch (err) {
+      if (abortController.signal.aborted) throw err;
+      lastErr = err;
+      console.log(`⚠️ Radyo bağlantı denemesi başarısız (${candidateUrl}): ${err.message}`);
+    }
+  }
+  throw lastErr || new Error('Radyo akışı açılamadı');
+}
+
+async function spawnStreamResource(session) {
   killFfmpeg(session);
 
+  const ac = new AbortController();
+  session.abortController = ac;
+
+  const candidateUrls = [session.url, ...(session.fallbacks || [])].filter(Boolean);
+  const isDirectHls = candidateUrls[0].toLowerCase().includes('.m3u8');
+
   const volFactor = Math.max(0.1, Math.min(1.5, (session.volume || 80) / 100)).toFixed(2);
-  const args = [
-    '-loglevel', 'error',
-    '-reconnect', '1',
-    '-reconnect_streamed', '1',
-    '-reconnect_delay_max', '5',
-    '-user_agent', 'Mozilla/5.0 (YASAN-MT2-RadioBot)',
-    '-i', session.url,
-    '-vn',
-    '-af', `volume=${volFactor}`,
-    '-c:a', 'libopus',
-    '-b:a', '96k',
-    '-ar', '48000',
-    '-ac', '2',
-    '-f', 'ogg',
-    'pipe:1',
-  ];
+  const outputArgs = ffmpegHasLibopus
+    ? ['-vn', '-af', `volume=${volFactor}`, '-c:a', 'libopus', '-b:a', '96k', '-ar', '48000', '-ac', '2', '-f', 'ogg', 'pipe:1']
+    : ['-vn', '-af', `volume=${volFactor}`, '-f', 's16le', '-ar', '48000', '-ac', '2', 'pipe:1'];
+  const streamType = ffmpegHasLibopus ? StreamType.OggOpus : StreamType.Raw;
 
-  const proc = spawn(ffmpegPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  if (isDirectHls) {
+    const args = ['-loglevel', 'error', '-reconnect', '1', '-reconnect_streamed', '1', '-i', candidateUrls[0], ...outputArgs];
+    const proc = spawn(ffmpegPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    session.ffmpeg = proc;
+    attachFfmpegLogs(session, proc);
+    return createAudioResource(proc.stdout, { inputType: streamType });
+  }
+
+  // Node'un kendi modern TLS/HTTPS motoruyla akışı aç -> FFmpeg'in stdin'ine (pipe:0) ver!
+  // Böylece Linux static ffmpeg TLS/CA sertifika hataları %100 ortadan kalkar.
+  const { res, finalUrl, contentType } = await openAudioStream(candidateUrls, ac);
+  if (session.stopped) {
+    ac.abort();
+    return null;
+  }
+
+  const fmt = detectInputFormat(contentType, finalUrl);
+  console.log(`📡 Radyo akışı bağlandı (${session.stationName}): HTTP ${res.status} [${contentType || 'stream'}] -> format=${fmt || 'auto'}`);
+
+  const inputArgs = ['-loglevel', 'error'];
+  if (fmt && fmt !== 'hls') {
+    inputArgs.push('-f', fmt);
+  }
+  inputArgs.push('-i', 'pipe:0');
+
+  const proc = spawn(ffmpegPath, [...inputArgs, ...outputArgs], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
   session.ffmpeg = proc;
+  attachFfmpegLogs(session, proc);
 
+  const nodeStream = Readable.fromWeb(res.body);
+  session.webStream = nodeStream;
+
+  nodeStream.on('error', (err) => {
+    if (!session.stopped && !ac.signal.aborted) {
+      session.lastError = `HTTP akış hatası: ${err.message}`;
+      console.log(`⚠️ Radyo HTTP akışı kesildi (${session.stationName}): ${err.message}`);
+    }
+  });
+  proc.stdin.on('error', () => {});
+  nodeStream.pipe(proc.stdin);
+
+  return createAudioResource(proc.stdout, { inputType: streamType });
+}
+
+function attachFfmpegLogs(session, proc) {
   proc.on('error', (err) => {
-    console.log(`⚠️ Radyo FFmpeg hatası (${session.stationName}): ${err.message}`);
+    session.lastError = `FFmpeg başlatma hatası: ${err.message}`;
+    console.log(`❌ Radyo FFmpeg hatası (${session.stationName}): ${err.message}`);
   });
   proc.stdout.on('error', () => {});
   proc.stderr.on('data', (chunk) => {
     const msg = chunk.toString().trim();
-    if (msg) session.lastError = msg.slice(0, 200);
+    if (msg) {
+      session.lastError = msg.slice(0, 220);
+      console.log(`⚠️ Radyo FFmpeg stderr (${session.stationName}): ${msg.slice(0, 220)}`);
+    }
   });
-
-  const resource = createAudioResource(proc.stdout, {
-    inputType: StreamType.OggOpus,
+  proc.on('close', (code) => {
+    if (!session.stopped && code !== 0 && code !== null) {
+      console.log(`⚠️ Radyo FFmpeg kapandı (${session.stationName}, exit=${code})`);
+    }
   });
-  return resource;
 }
 
-function playIntoSession(session) {
+async function playIntoSession(session) {
   if (!session || session.stopped) return;
   clearTimers(session);
 
   try {
-    const resource = spawnStreamResource(session);
+    const resource = await spawnStreamResource(session);
+    if (!resource || session.stopped) return;
     session.player.play(resource);
     session.stableTimer = setTimeout(() => {
       session.retryDelayMs = 3000;
     }, 30_000);
   } catch (err) {
+    if (session.stopped) return;
     session.lastError = err.message;
-    scheduleStreamRestart(session, `stream başlatma hatası: ${err.message}`);
+    console.log(`❌ Radyo akış hatası (${session.stationName}): ${err.message}`);
+    scheduleStreamRestart(session, `akış hatası: ${err.message}`);
   }
 }
 
@@ -212,6 +335,7 @@ function stopSessionInternal(guildId, destroyConn = true) {
 async function startRadio({ guild, channel, stationKey, customUrl, volume = 80, onStateChange }) {
   const preset = stationKey ? RADIO_STATIONS[stationKey] : null;
   const streamUrl = (customUrl || preset?.url || RADIO_STATIONS.mydonose.url).trim();
+  const fallbacks = customUrl ? [] : preset?.fallbacks || RADIO_STATIONS.mydonose.fallbacks || [];
 
   if (!/^https?:\/\//i.test(streamUrl)) {
     throw new Error('Geçerli bir `http://` veya `https://` canlı radyo yayın linki gir.');
@@ -244,13 +368,13 @@ async function startRadio({ guild, channel, stationKey, customUrl, volume = 80, 
   // Ses bağlantısının Ready olmasını bekle (UDP / yetki doğrulaması)
   try {
     await entersState(connection, VoiceConnectionStatus.Ready, 20_000);
-  } catch (err) {
+  } catch {
     try {
       connection.destroy();
     } catch {}
     throw new Error(
       'Ses kanalına bağlanılamadı (20sn zaman aşımı). Botun kanala **Bağlan & Konuş** yetkisi olduğunu kontrol et; ' +
-        'yetkiler tamsa bulut sunucunun (Render) ağı Discord UDP ses trafiğini kısıtlıyor olabilir.'
+        'yetkiler tamsa sunucu ağı Discord UDP ses trafiğini kısıtlıyor olabilir.'
     );
   }
 
@@ -266,10 +390,13 @@ async function startRadio({ guild, channel, stationKey, customUrl, volume = 80, 
     stationKey: customUrl ? 'custom' : preset?.key || 'mydonose',
     stationName,
     url: streamUrl,
+    fallbacks,
     volume: safeVol,
     connection,
     player,
     ffmpeg: null,
+    webStream: null,
+    abortController: null,
     retryTimer: null,
     stableTimer: null,
     retryDelayMs: 3000,
@@ -281,6 +408,10 @@ async function startRadio({ guild, channel, stationKey, customUrl, volume = 80, 
 
   sessions.set(guild.id, session);
   connection.subscribe(player);
+
+  player.on(AudioPlayerStatus.Playing, () => {
+    console.log(`▶️ Radyo yayını AKTİF (Playing): ${session.stationName} -> #${channel.name}`);
+  });
 
   // Yayın koparsa otomatik tekrar başlat (7/24 kesintisiz)
   player.on(AudioPlayerStatus.Idle, () => {
@@ -304,7 +435,6 @@ async function startRadio({ guild, channel, stationKey, customUrl, volume = 80, 
         entersState(connection, VoiceConnectionStatus.Signalling, 5_000),
         entersState(connection, VoiceConnectionStatus.Connecting, 5_000),
       ]);
-      // Discord kendisi yeniden bağlanıyor
     } catch {
       if (session.stopped) return;
       console.log(`⚠️ Radyo ses bağlantısı koptu (${guild.name}), 5sn sonra tekrar bağlanılıyor...`);
@@ -327,7 +457,7 @@ async function startRadio({ guild, channel, stationKey, customUrl, volume = 80, 
   });
 
   // Akışı başlat
-  playIntoSession(session);
+  await playIntoSession(session);
 
   // Kalıcı ayar + bulut yedeği
   const cfg = loadRadioConfig();
