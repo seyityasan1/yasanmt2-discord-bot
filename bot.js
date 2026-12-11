@@ -49,6 +49,18 @@ const {
   pickRandomWinners,
 } = require('./giveaways');
 
+const {
+  RADIO_STATIONS,
+  loadRadioConfig,
+  saveRadioConfig,
+  startRadio,
+  stopRadio,
+  getRadioStatus,
+  getActiveRadioCount,
+  resumeSavedRadios,
+  shutdownAllRadios,
+} = require('./radio');
+
 const TOKEN = process.argv[2] || process.env.DISCORD_TOKEN;
 
 if (!TOKEN || TOKEN === 'BURAYA_BOT_TOKENINI_YAPISTIR') {
@@ -250,6 +262,50 @@ const SLASH_COMMANDS = [
         .setMaxValue(10)
         .setRequired(false)
     ),
+
+  new SlashCommandBuilder()
+    .setName('radyo-cal')
+    .setDescription('Ses kanalında 7/24 canlı radyo başlat — Varsayılan: Radyo Mydonose (Yetkili)')
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages)
+    .addStringOption((opt) =>
+      opt
+        .setName('istasyon')
+        .setDescription('Hazır radyo seç (Boş bırakırsan: Radyo Mydonose)')
+        .setRequired(false)
+        .addChoices(
+          ...Object.values(RADIO_STATIONS).map((s) => ({ name: s.name, value: s.key }))
+        )
+    )
+    .addStringOption((opt) =>
+      opt
+        .setName('link')
+        .setDescription('Kendi canlı radyo yayın linkin (.mp3 / .aac / .m3u8 — opsiyonel)')
+        .setRequired(false)
+    )
+    .addChannelOption((opt) =>
+      opt
+        .setName('kanal')
+        .setDescription('Hangi ses odasında çalsın? (Boşsa bulunduğun oda veya 📻・7/24 Radyo)')
+        .addChannelTypes(ChannelType.GuildVoice)
+        .setRequired(false)
+    )
+    .addIntegerOption((opt) =>
+      opt
+        .setName('ses')
+        .setDescription('Ses düzeyi % (10 - 150, varsayılan: 80)')
+        .setMinValue(10)
+        .setMaxValue(150)
+        .setRequired(false)
+    ),
+
+  new SlashCommandBuilder()
+    .setName('radyo-durdur')
+    .setDescription('7/24 radyoyu durdur ve botu ses kanalından çıkar (Yetkili)')
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages),
+
+  new SlashCommandBuilder()
+    .setName('radyo-durum')
+    .setDescription('Şu an çalan 7/24 radyo bilgisini göster'),
 ].map((c) => c.toJSON());
 
 // =========================================================================
@@ -536,8 +592,12 @@ async function restoreCloudBackup(client) {
   try {
     const localGiveaways = loadGiveaways();
     const localState = loadState();
+    const localRadio = loadRadioConfig();
     const needsRestore =
-      localGiveaways.length === 0 || !localState.youtubeInitialized || !localState.botAvatarHash;
+      localGiveaways.length === 0 ||
+      !localState.youtubeInitialized ||
+      !localState.botAvatarHash ||
+      Object.keys(localRadio).length === 0;
     if (!needsRestore) return;
 
     const logCh = findBackupChannel(client);
@@ -569,6 +629,12 @@ async function restoreCloudBackup(client) {
         updated = true;
       }
       if (updated) saveState(merged);
+    }
+    if (Object.keys(localRadio).length === 0 && backup.radioConfig && typeof backup.radioConfig === 'object') {
+      saveRadioConfig(backup.radioConfig);
+      if (Object.keys(backup.radioConfig).length > 0) {
+        restoredParts.push('7/24 Radyo ayarı');
+      }
     }
 
     if (restoredParts.length > 0) {
@@ -610,6 +676,7 @@ async function saveCloudBackupNow(client) {
       updatedAt: new Date().toISOString(),
       giveaways: loadGiveaways().slice(-50),
       feedState: loadState(),
+      radioConfig: loadRadioConfig(),
     };
     const file = new AttachmentBuilder(Buffer.from(JSON.stringify(payload, null, 2), 'utf8'), {
       name: 'yasan-backup.json',
@@ -659,6 +726,7 @@ function startHttpServer() {
         bot: activeClient?.user?.tag || 'connecting',
         guilds: activeClient?.guilds?.cache?.size || 0,
         activeGiveaways: loadGiveaways().filter((g) => !g.ended).length,
+        activeRadios: getActiveRadioCount(),
         uptimeSeconds: Math.floor(process.uptime()),
       });
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -884,18 +952,21 @@ function attachListeners(client, hasMembersIntent) {
       try {
         await guild.commands.set(SLASH_COMMANDS);
         console.log(
-          `   ⚡ Slash komutları yüklendi (${guild.name}): /duyuru, /yayin-ac, /video-paylas, /reels-paylas, /son-videoyu-paylas, /kayit-et, /cekilis-olustur, /cekilis-bitir, /cekilis-yeniden-cek`
+          `   ⚡ Slash komutları yüklendi (${guild.name}): /duyuru, /yayin-ac, /video-paylas, /reels-paylas, /son-videoyu-paylas, /kayit-et, /cekilis-olustur, /cekilis-bitir, /cekilis-yeniden-cek, /radyo-cal, /radyo-durdur, /radyo-durum`
         );
       } catch (err) {
         console.log(`   ⚠️ Slash komut kaydı uyarısı (${guild.name}): ${err.message}`);
       }
     }
 
-    // Render vb. geçici disklerde önceki çekiliş & video hafızasını #log-kayitlari'ndan geri yükle
+    // Render vb. geçici disklerde önceki çekiliş, radyo & video hafızasını #log-kayitlari'ndan geri yükle
     await restoreCloudBackup(client);
 
     // Yeni bot profil fotoğrafı eklendiyse tek seferlik otomatik uygula
     await syncBotAvatar(client);
+
+    // Daha önce açık bırakılmış 7/24 radyo varsa otomatik devam ettir
+    resumeSavedRadios(client, () => scheduleCloudBackup(client)).catch(() => {});
 
     // Feed & Çekiliş zamanlayıcılarını başlat
     await pollFeeds(client);
@@ -1278,6 +1349,118 @@ function attachListeners(client, hasMembersIntent) {
           content: `✅ Yeniden çekiliş tamamlandı! Yeni kazanan: ${mentions}`,
           flags: MessageFlags.Ephemeral,
         });
+      }
+
+      // /radyo-cal
+      if (cmd === 'radyo-cal') {
+        const stationKey = interaction.options.getString('istasyon') || 'mydonose';
+        const customUrl = (interaction.options.getString('link') || '').trim();
+        const chosenCh = interaction.options.getChannel('kanal');
+        const volume = interaction.options.getInteger('ses') || 80;
+
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+        let targetVoice = chosenCh || member.voice?.channel || null;
+        if (!targetVoice) {
+          targetVoice = guild.channels.cache.find(
+            (c) => c.type === ChannelType.GuildVoice && /radyo/i.test(c.name)
+          );
+        }
+        if (!targetVoice) {
+          try {
+            const voiceCategory = guild.channels.cache.find(
+              (c) => c.type === ChannelType.GuildCategory && /sesli/i.test(c.name)
+            );
+            targetVoice = await guild.channels.create({
+              name: '📻・7/24 Radyo',
+              type: ChannelType.GuildVoice,
+              parent: voiceCategory ? voiceCategory.id : undefined,
+            });
+          } catch (err) {
+            return interaction.editReply(
+              `❌ Önce bir ses kanalına gir ya da \`kanal\` seçeneğinden bir ses odası seç! *(Otomatik oda açılamadı: ${err.message})*`
+            );
+          }
+        }
+
+        try {
+          const session = await startRadio({
+            guild,
+            channel: targetVoice,
+            stationKey: customUrl ? null : stationKey,
+            customUrl: customUrl || null,
+            volume,
+            onStateChange: () => scheduleCloudBackup(client),
+          });
+
+          const embed = new EmbedBuilder()
+            .setColor(COLORS.GOLD)
+            .setAuthor({ name: 'YASAN MT2 • 7/24 CANLI RADYO' })
+            .setTitle(`${session.stationName} Başladı!`)
+            .setDescription(
+              `🔊 **Ses Odası:** <#${targetVoice.id}>\n` +
+                `🎚️ **Ses Düzeyi:** %${session.volume}\n` +
+                `♾️ **Mod:** 7/24 Kesintisiz *(yayın koparsa otomatik yeniden bağlanır)*\n\n` +
+                `Durdurmak için \`/radyo-durdur\`, değiştirmek için tekrar \`/radyo-cal\` yazabilirsin.`
+            )
+            .setFooter({ text: 'YASAN BOT • 7/24 Radyo Sistemi' })
+            .setTimestamp();
+
+          await sendLog(
+            guild,
+            new EmbedBuilder()
+              .setColor(COLORS.CYAN)
+              .setTitle('📻 7/24 Radyo Başlatıldı')
+              .setDescription(
+                `**İstasyon:** ${session.stationName}\n**Oda:** <#${targetVoice.id}>\n**Ses:** %${session.volume}\n**Başlatan:** <@${user.id}>`
+              )
+              .setTimestamp()
+          );
+
+          return interaction.editReply({ embeds: [embed] });
+        } catch (err) {
+          return interaction.editReply(`❌ Radyo başlatılamadı: ${err.message}`);
+        }
+      }
+
+      // /radyo-durdur
+      if (cmd === 'radyo-durdur') {
+        const stopped = stopRadio(guild.id, () => scheduleCloudBackup(client));
+        if (!stopped) {
+          return interaction.reply({
+            content: 'ℹ️ Şu an aktif çalan bir radyo yok.',
+            flags: MessageFlags.Ephemeral,
+          });
+        }
+        return interaction.reply({
+          content: '⏹️ 7/24 radyo durduruldu ve bot ses kanalından ayrıldı.',
+          flags: MessageFlags.Ephemeral,
+        });
+      }
+
+      // /radyo-durum
+      if (cmd === 'radyo-durum') {
+        const st = getRadioStatus(guild.id);
+        if (!st) {
+          return interaction.reply({
+            content: '📻 Şu an aktif radyo çalmıyor. Yetkili biri `/radyo-cal` ile **Radyo Mydonose** başlatabilir!',
+            flags: MessageFlags.Ephemeral,
+          });
+        }
+        const startedUnix = Math.floor(st.startedAt / 1000);
+        const embed = new EmbedBuilder()
+          .setColor(COLORS.CYAN)
+          .setTitle(`📻 Canlı Yayın: ${st.stationName}`)
+          .setDescription(
+            `🔊 **Ses Odası:** <#${st.channelId}>\n` +
+              `🎚️ **Ses:** %${st.volume}\n` +
+              `📡 **Bağlantı:** \`${st.voiceStatus}\` • **Oynatıcı:** \`${st.playerStatus}\`\n` +
+              `⏱️ **Başlangıç:** <t:${startedUnix}:R>\n` +
+              `🔄 **Yeniden Bağlanma:** ${st.reconnectCount} kez`
+          )
+          .setFooter({ text: 'YASAN MT2 • 7/24 Radyo' })
+          .setTimestamp();
+        return interaction.reply({ embeds: [embed], flags: MessageFlags.Ephemeral });
       }
       return;
     }
@@ -1682,6 +1865,7 @@ async function startBot() {
 
 function handleShutdown(signal) {
   console.log(`\n🛑 ${signal} alındı, bot temiz kapatılıyor...`);
+  shutdownAllRadios();
   if (httpServer) httpServer.close();
   if (activeClient) activeClient.destroy();
   process.exit(0);
