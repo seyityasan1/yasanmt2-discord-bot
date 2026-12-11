@@ -42,10 +42,46 @@ const DATA_DIR = path.join(__dirname, 'data');
 const RADIO_FILE = path.join(DATA_DIR, 'radio.json');
 
 const RADIO_STATIONS = {
+  dancewave: {
+    key: 'dancewave',
+    name: '🔥 Dance Wave! (Club/EDM — 0 Kasma)',
+    url: 'https://dancewave.online/dance.opus',
+    directOpus: true,
+    fallbacks: ['https://retro.dancewave.online/retrodance.opus'],
+  },
+  danceretro: {
+    key: 'danceretro',
+    name: '⚡ Dance Retro (2000s Club — 0 Kasma)',
+    url: 'https://retro.dancewave.online/retrodance.opus',
+    directOpus: true,
+    fallbacks: ['https://dancewave.online/dance.opus'],
+  },
+  darksynth: {
+    key: 'darksynth',
+    name: '😈 Darksynth Boss Fight (0 Kasma)',
+    url: 'https://stream.nightride.fm/darksynth.ogg',
+    directOpus: true,
+    fallbacks: ['https://stream.nightride.fm/nightride.ogg'],
+  },
+  nightride: {
+    key: 'nightride',
+    name: '🌃 Nightride Synthwave (0 Kasma)',
+    url: 'https://stream.nightride.fm/nightride.ogg',
+    directOpus: true,
+    fallbacks: [],
+  },
+  chillsynth: {
+    key: 'chillsynth',
+    name: '🎧 ChillSynth Farm (0 Kasma)',
+    url: 'https://stream.nightride.fm/chillsynth.ogg',
+    directOpus: true,
+    fallbacks: [],
+  },
   mydonose: {
     key: 'mydonose',
     name: '📻 Radyo Mydonose',
     url: 'https://playerservices.streamtheworld.com/api/livestream-redirect/RADIO_MYDONOSE.mp3',
+    directOpus: false,
     fallbacks: [
       'https://playerservices.streamtheworld.com/api/livestream-redirect/RADIO_MYDONOSEAAC.aac',
       'https://playerservices.streamtheworld.com/api/livestream-redirect/RADIO_MYDONOSE_SC',
@@ -56,30 +92,35 @@ const RADIO_STATIONS = {
     key: 'superfm',
     name: '🎵 Süper FM',
     url: 'https://playerservices.streamtheworld.com/api/livestream-redirect/SUPER_FM.mp3',
+    directOpus: false,
     fallbacks: ['https://playerservices.streamtheworld.com/api/livestream-redirect/SUPER_FMAAC.aac'],
   },
   metrofm: {
     key: 'metrofm',
     name: '🎧 Metro FM',
     url: 'https://playerservices.streamtheworld.com/api/livestream-redirect/METRO_FM.mp3',
+    directOpus: false,
     fallbacks: ['https://playerservices.streamtheworld.com/api/livestream-redirect/METRO_FMAAC.aac'],
   },
   joyturk: {
     key: 'joyturk',
     name: '🎸 JoyTürk',
     url: 'https://playerservices.streamtheworld.com/api/livestream-redirect/JOY_TURK.mp3',
+    directOpus: false,
     fallbacks: ['https://playerservices.streamtheworld.com/api/livestream-redirect/JOY_TURKAAC.aac'],
   },
   powerturk: {
     key: 'powerturk',
     name: '🔥 PowerTürk',
     url: 'https://live.powerapp.com.tr/powerturk/mpeg/icecast.audio',
+    directOpus: false,
     fallbacks: [],
   },
   fenomen: {
     key: 'fenomen',
     name: '⚡ Radyo Fenomen',
     url: 'https://live.radyofenomen.com/fenomen/128/icecast.audio',
+    directOpus: false,
     fallbacks: [],
   },
 };
@@ -254,6 +295,33 @@ async function spawnStreamResource(session) {
   }
 
   const fmt = detectInputFormat(contentType, finalUrl);
+  const canBypassFfmpeg =
+    volNum === 100 &&
+    (session.directOpus || /\.opus(\?|$)/i.test(finalUrl));
+
+  if (canBypassFfmpeg) {
+    // SIFIR FFMPEG / SIFIR CPU DÖNÜŞTÜRME! Doğrudan ham Ogg/Opus akışı (Render Free'de ~%1.5 CPU, 0 takılma!)
+    session.mode = 'direct-opus';
+    console.log(`⚡ Sıfır-FFmpeg Doğrudan Opus Akışı (${session.stationName}): HTTP ${res.status} [${contentType || 'audio/ogg'}] — 0 Kasma Modu!`);
+
+    const nodeStream = Readable.fromWeb(res.body);
+    const smoothOut = new PassThrough({ highWaterMark: 1 << 17 });
+    session.webStream = nodeStream;
+    session.smoothOut = smoothOut;
+
+    nodeStream.on('error', (err) => {
+      if (!session.stopped && !ac.signal.aborted) {
+        session.lastError = `HTTP akış hatası: ${err.message}`;
+        console.log(`⚠️ Doğrudan Opus akışı kesildi (${session.stationName}): ${err.message}`);
+      }
+    });
+    smoothOut.on('error', () => {});
+    nodeStream.pipe(smoothOut);
+
+    return createAudioResource(smoothOut, { inputType: StreamType.OggOpus });
+  }
+
+  session.mode = 'ffmpeg';
   console.log(`📡 Radyo akışı bağlandı (${session.stationName}): HTTP ${res.status} [${contentType || 'stream'}] -> format=${fmt || 'auto'} (low-cpu 64k opus)`);
 
   const inputArgs = ['-loglevel', 'error', '-threads', '1'];
@@ -375,8 +443,11 @@ function stopSessionInternal(guildId, destroyConn = true) {
 
 async function startRadio({ guild, channel, stationKey, customUrl, volume = 100, onStateChange }) {
   const preset = stationKey ? RADIO_STATIONS[stationKey] : null;
-  const streamUrl = (customUrl || preset?.url || RADIO_STATIONS.mydonose.url).trim();
-  const fallbacks = customUrl ? [] : preset?.fallbacks || RADIO_STATIONS.mydonose.fallbacks || [];
+  const streamUrl = (customUrl || preset?.url || RADIO_STATIONS.dancewave.url).trim();
+  const fallbacks = customUrl ? [] : preset?.fallbacks || RADIO_STATIONS.dancewave.fallbacks || [];
+  const directOpus = customUrl
+    ? /\.opus(\?|$)/i.test(streamUrl)
+    : Boolean(preset ? preset.directOpus : RADIO_STATIONS.dancewave.directOpus);
 
   if (!/^https?:\/\//i.test(streamUrl)) {
     throw new Error('Geçerli bir `http://` veya `https://` canlı radyo yayın linki gir.');
@@ -391,7 +462,7 @@ async function startRadio({ guild, channel, stationKey, customUrl, volume = 100,
 
   const stationName = customUrl
     ? `📻 Özel Radyo (${parsedHost})`
-    : preset?.name || RADIO_STATIONS.mydonose.name;
+    : preset?.name || RADIO_STATIONS.dancewave.name;
 
   const safeVol = Math.max(10, Math.min(150, Number(volume) || 100));
 
@@ -429,10 +500,12 @@ async function startRadio({ guild, channel, stationKey, customUrl, volume = 100,
   const session = {
     guildId: guild.id,
     channelId: channel.id,
-    stationKey: customUrl ? 'custom' : preset?.key || 'mydonose',
+    stationKey: customUrl ? 'custom' : preset?.key || 'dancewave',
     stationName,
     url: streamUrl,
     fallbacks,
+    directOpus,
+    mode: directOpus && safeVol === 100 ? 'direct-opus' : 'ffmpeg',
     volume: safeVol,
     connection,
     player,
@@ -507,6 +580,7 @@ async function startRadio({ guild, channel, stationKey, customUrl, volume = 100,
   const cfg = loadRadioConfig();
   cfg[guild.id] = {
     enabled: true,
+    migratedToMusicRoom: true,
     guildId: guild.id,
     channelId: channel.id,
     stationKey: session.stationKey,
@@ -527,12 +601,14 @@ function stopRadio(guildId, onStateChange) {
   stopSessionInternal(guildId, true);
 
   const cfg = loadRadioConfig();
-  if (cfg[guildId]) {
-    cfg[guildId].enabled = false;
-    cfg[guildId].updatedAt = Date.now();
-    saveRadioConfig(cfg);
-    if (typeof onStateChange === 'function') onStateChange();
-  }
+  cfg[guildId] = {
+    ...(cfg[guildId] || { guildId }),
+    enabled: false,
+    migratedToMusicRoom: true,
+    updatedAt: Date.now(),
+  };
+  saveRadioConfig(cfg);
+  if (typeof onStateChange === 'function') onStateChange();
   return hadSession;
 }
 
@@ -545,6 +621,7 @@ function getRadioStatus(guildId) {
     url: session.url,
     channelId: session.channelId,
     volume: session.volume,
+    mode: session.mode || 'ffmpeg',
     voiceStatus: session.connection?.state?.status || 'unknown',
     playerStatus: session.player?.state?.status || 'unknown',
     startedAt: session.startedAt,
@@ -559,10 +636,34 @@ function getActiveRadioCount() {
 
 async function resumeSavedRadios(client, onStateChange) {
   const cfg = loadRadioConfig();
-  for (const [guildId, entry] of Object.entries(cfg)) {
+
+  for (const [, guild] of client.guilds.cache) {
+    const entry = cfg[guild.id];
+    const musicCh = guild.channels.cache.find(
+      (c) => c.type === 2 && /müzik|muzik/i.test(c.name)
+    );
+
+    // Kullanıcı bilerek /radyo-durdur yaptıysa tekrar açma
+    if (entry && entry.enabled === false && entry.migratedToMusicRoom) continue;
+
+    // Yeni 🎵・7/24 Müzik odası açıldıysa ve henüz oraya geçirilmediyse -> sıfır-CPU Dance Wave! ile otomatik başlat!
+    if (musicCh && (!entry || !entry.migratedToMusicRoom)) {
+      try {
+        await startRadio({
+          guild,
+          channel: musicCh,
+          stationKey: 'dancewave',
+          customUrl: null,
+          volume: 100,
+          onStateChange,
+        });
+      } catch (err) {
+        console.log(`⚠️ 🎵・7/24 Müzik otomatik başlatma hatası (${guild.name}): ${err.message}`);
+      }
+      continue;
+    }
+
     if (!entry || !entry.enabled || !entry.channelId) continue;
-    const guild = client.guilds.cache.get(guildId);
-    if (!guild) continue;
     const ch = guild.channels.cache.get(entry.channelId) || (await guild.channels.fetch(entry.channelId).catch(() => null));
     if (!ch) continue;
     try {
@@ -571,7 +672,7 @@ async function resumeSavedRadios(client, onStateChange) {
         channel: ch,
         stationKey: entry.stationKey === 'custom' ? null : entry.stationKey,
         customUrl: entry.stationKey === 'custom' ? entry.url : null,
-        volume: entry.volume || 80,
+        volume: entry.volume || 100,
         onStateChange,
       });
     } catch (err) {

@@ -267,12 +267,12 @@ const SLASH_COMMANDS = [
 
   new SlashCommandBuilder()
     .setName('radyo-cal')
-    .setDescription('Ses kanalında 7/24 canlı radyo başlat — Varsayılan: Radyo Mydonose (Yetkili)')
+    .setDescription('🎵・7/24 Müzik odasında sıfır takılmayla 7/24 müzik başlat (Yetkili)')
     .setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages)
     .addStringOption((opt) =>
       opt
         .setName('istasyon')
-        .setDescription('Hazır radyo seç (Boş bırakırsan: Radyo Mydonose)')
+        .setDescription('İstasyon seç (0 Kasma olanlar Render’da sıfır donmayla çalar!)')
         .setRequired(false)
         .addChoices(
           ...Object.values(RADIO_STATIONS).map((s) => ({ name: s.name, value: s.key }))
@@ -281,13 +281,13 @@ const SLASH_COMMANDS = [
     .addStringOption((opt) =>
       opt
         .setName('link')
-        .setDescription('Kendi canlı radyo yayın linkin (.mp3 / .aac / .m3u8 — opsiyonel)')
+        .setDescription('Kendi canlı yayın linkin (.opus / .mp3 / .aac — opsiyonel)')
         .setRequired(false)
     )
     .addChannelOption((opt) =>
       opt
         .setName('kanal')
-        .setDescription('Hangi ses odasında çalsın? (Boşsa bulunduğun oda veya 📻・7/24 Radyo)')
+        .setDescription('Ses odası (Boş bırakırsan otomatik 🎵・7/24 Müzik)')
         .addChannelTypes(ChannelType.GuildVoice)
         .setRequired(false)
     )
@@ -1378,17 +1378,21 @@ function attachListeners(client, hasMembersIntent) {
 
       // /radyo-cal
       if (cmd === 'radyo-cal') {
-        const stationKey = interaction.options.getString('istasyon') || 'mydonose';
+        const stationKey = interaction.options.getString('istasyon') || 'dancewave';
         const customUrl = (interaction.options.getString('link') || '').trim();
         const chosenCh = interaction.options.getChannel('kanal');
         const volume = interaction.options.getInteger('ses') || 100;
 
         await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
-        let targetVoice = chosenCh || member.voice?.channel || null;
+        let targetVoice =
+          chosenCh ||
+          guild.channels.cache.find((c) => c.type === ChannelType.GuildVoice && /müzik|muzik/i.test(c.name)) ||
+          member.voice?.channel ||
+          null;
         if (!targetVoice) {
           targetVoice = guild.channels.cache.find(
-            (c) => c.type === ChannelType.GuildVoice && /müzik|muzik|radyo/i.test(c.name)
+            (c) => c.type === ChannelType.GuildVoice && /radyo/i.test(c.name)
           );
         }
         if (!targetVoice) {
@@ -1478,7 +1482,7 @@ function attachListeners(client, hasMembersIntent) {
           .setTitle(`📻 Canlı Yayın: ${st.stationName}`)
           .setDescription(
             `🔊 **Ses Odası:** <#${st.channelId}>\n` +
-              `🎚️ **Ses:** %${st.volume}\n` +
+              `🎚️ **Ses:** %${st.volume} • **Motor:** ${st.mode === 'direct-opus' ? '⚡ Sıfır-FFmpeg Opus (0 Kasma)' : '🎛️ FFmpeg'}\n` +
               `📡 **Bağlantı:** \`${st.voiceStatus}\` • **Oynatıcı:** \`${st.playerStatus}\`\n` +
               `⏱️ **Başlangıç:** <t:${startedUnix}:R>\n` +
               `🔄 **Yeniden Bağlanma:** ${st.reconnectCount} kez` +
