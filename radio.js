@@ -1,7 +1,8 @@
 const fs = require('fs');
 const path = require('path');
 const { spawn, execFileSync } = require('child_process');
-const { Readable, PassThrough } = require('stream');
+const { Readable, PassThrough, Transform } = require('stream');
+const prism = require('prism-media');
 const {
   joinVoiceChannel,
   createAudioPlayer,
@@ -36,6 +37,102 @@ try {
   console.log(`🎛️ Radyo FFmpeg hazır: ${ffmpegPath} (libopus: ${ffmpegHasLibopus ? 'evet' : 'hayır -> PCM/opusscript'})`);
 } catch (err) {
   console.log(`⚠️ Radyo FFmpeg kontrol uyarısı (${ffmpegPath}): ${err.message}`);
+}
+
+// RFC 6716 Opus çoklu kare (40ms/60ms code=1,2,3) paketlerini Discord'un istediği
+// tam 20ms (code=0) tekli Opus karelerine sıfır CPU / sıfır FFmpeg ile böler!
+function readOpusFrameLen(buf, offset) {
+  const b0 = buf[offset];
+  if (b0 < 252) return { len: b0, next: offset + 1 };
+  return { len: 4 * buf[offset + 1] + b0, next: offset + 2 };
+}
+
+function splitOpusPacketToSingleFrames(pkt) {
+  if (!pkt || pkt.length < 2) return [pkt];
+  const toc = pkt[0];
+  const code = toc & 0x03;
+  if (code === 0) return [pkt];
+
+  const singleToc = toc & 0xfc;
+  if (code === 1) {
+    const dataLen = pkt.length - 1;
+    if (dataLen % 2 !== 0) return [pkt];
+    const half = dataLen / 2;
+    return [
+      Buffer.concat([Buffer.from([singleToc]), pkt.subarray(1, 1 + half)]),
+      Buffer.concat([Buffer.from([singleToc]), pkt.subarray(1 + half)]),
+    ];
+  }
+  if (code === 2) {
+    const { len: len1, next } = readOpusFrameLen(pkt, 1);
+    return [
+      Buffer.concat([Buffer.from([singleToc]), pkt.subarray(next, next + len1)]),
+      Buffer.concat([Buffer.from([singleToc]), pkt.subarray(next + len1)]),
+    ];
+  }
+
+  // code === 3: M adet kare (ör. Dance Wave 60ms = 3x20ms)
+  const flags = pkt[1];
+  const vbr = Boolean(flags & 0x80);
+  const hasPadding = Boolean(flags & 0x40);
+  const M = flags & 0x3f;
+  if (M <= 1) return [pkt];
+
+  let pos = 2;
+  let padBytes = 0;
+  if (hasPadding) {
+    while (pos < pkt.length) {
+      const p = pkt[pos++];
+      if (p === 255) padBytes += 254;
+      else {
+        padBytes += p;
+        break;
+      }
+    }
+  }
+  const end = pkt.length - padBytes;
+  const out = [];
+
+  if (!vbr) {
+    const total = end - pos;
+    if (total <= 0 || total % M !== 0) return [pkt];
+    const fLen = total / M;
+    for (let i = 0; i < M; i++) {
+      out.push(Buffer.concat([Buffer.from([singleToc]), pkt.subarray(pos + i * fLen, pos + (i + 1) * fLen)]));
+    }
+    return out;
+  }
+
+  const lengths = [];
+  for (let i = 0; i < M - 1; i++) {
+    const r = readOpusFrameLen(pkt, pos);
+    lengths.push(r.len);
+    pos = r.next;
+  }
+  for (let i = 0; i < M - 1; i++) {
+    out.push(Buffer.concat([Buffer.from([singleToc]), pkt.subarray(pos, pos + lengths[i])]));
+    pos += lengths[i];
+  }
+  out.push(Buffer.concat([Buffer.from([singleToc]), pkt.subarray(pos, end)]));
+  return out;
+}
+
+class OpusFrameSplitter extends Transform {
+  constructor() {
+    super({ objectMode: true, highWaterMark: 150 }); // 150 * 20ms = 3 saniyelik pürüzsüz tampon
+  }
+  _transform(pkt, _enc, cb) {
+    try {
+      const frames = splitOpusPacketToSingleFrames(pkt);
+      for (const f of frames) {
+        if (f && f.length > 0) this.push(f);
+      }
+      cb();
+    } catch {
+      this.push(pkt);
+      cb();
+    }
+  }
 }
 
 const DATA_DIR = path.join(__dirname, 'data');
@@ -175,6 +272,18 @@ function killFfmpeg(session) {
     } catch {}
     session.smoothOut = null;
   }
+  if (session.demuxer) {
+    try {
+      session.demuxer.destroy();
+    } catch {}
+    session.demuxer = null;
+  }
+  if (session.splitter) {
+    try {
+      session.splitter.destroy();
+    } catch {}
+    session.splitter = null;
+  }
   if (session.ffmpeg) {
     try {
       const proc = session.ffmpeg;
@@ -300,14 +409,19 @@ async function spawnStreamResource(session) {
     (session.directOpus || /\.opus(\?|$)/i.test(finalUrl));
 
   if (canBypassFfmpeg) {
-    // SIFIR FFMPEG / SIFIR CPU DÖNÜŞTÜRME! Doğrudan ham Ogg/Opus akışı (Render Free'de ~%1.5 CPU, 0 takılma!)
+    // SIFIR FFMPEG / SIFIR CPU DÖNÜŞTÜRME!
+    // OggDemuxer -> RFC 6716 OpusFrameSplitter (60ms -> 3x20ms kare) -> 3sn tampon -> StreamType.Opus!
     session.mode = 'direct-opus';
-    console.log(`⚡ Sıfır-FFmpeg Doğrudan Opus Akışı (${session.stationName}): HTTP ${res.status} [${contentType || 'audio/ogg'}] — 0 Kasma Modu!`);
+    console.log(`⚡ Sıfır-FFmpeg Doğrudan 20ms Opus Akışı (${session.stationName}): HTTP ${res.status} [${contentType || 'audio/ogg'}] — 0 Kasma Modu!`);
 
     const nodeStream = Readable.fromWeb(res.body);
     const smoothOut = new PassThrough({ highWaterMark: 1 << 17 });
+    const demuxer = new prism.opus.OggDemuxer();
+    const splitter = new OpusFrameSplitter();
     session.webStream = nodeStream;
     session.smoothOut = smoothOut;
+    session.demuxer = demuxer;
+    session.splitter = splitter;
 
     nodeStream.on('error', (err) => {
       if (!session.stopped && !ac.signal.aborted) {
@@ -316,9 +430,14 @@ async function spawnStreamResource(session) {
       }
     });
     smoothOut.on('error', () => {});
-    nodeStream.pipe(smoothOut);
+    demuxer.on('error', (err) => {
+      if (!session.stopped) console.log(`⚠️ OggDemuxer uyarısı (${session.stationName}): ${err.message}`);
+    });
+    splitter.on('error', () => {});
 
-    return createAudioResource(smoothOut, { inputType: StreamType.OggOpus });
+    nodeStream.pipe(smoothOut).pipe(demuxer).pipe(splitter);
+
+    return createAudioResource(splitter, { inputType: StreamType.Opus });
   }
 
   session.mode = 'ffmpeg';
@@ -513,6 +632,8 @@ async function startRadio({ guild, channel, stationKey, customUrl, volume = 100,
     webStream: null,
     smoothIn: null,
     smoothOut: null,
+    demuxer: null,
+    splitter: null,
     abortController: null,
     retryTimer: null,
     stableTimer: null,
