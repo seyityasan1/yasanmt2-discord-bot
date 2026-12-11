@@ -519,6 +519,67 @@ async function buildYasanMt2Server(guild) {
     permissionOverwrites: memberVoiceAccess,
   });
 
+  await guild.channels.create({
+    name: '🎵・7/24 Müzik',
+    type: ChannelType.GuildVoice,
+    parent: voiceCat.id,
+    rtcRegion: 'rotterdam',
+    permissionOverwrites: [
+      {
+        id: everyoneId,
+        deny: [
+          PermissionFlagsBits.ViewChannel,
+          PermissionFlagsBits.Connect,
+          PermissionFlagsBits.Speak,
+          PermissionFlagsBits.Stream,
+          PermissionFlagsBits.UseSoundboard,
+          PermissionFlagsBits.UseExternalSounds,
+        ],
+      },
+      {
+        id: roleMap.unregistered.id,
+        deny: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect, PermissionFlagsBits.Speak],
+      },
+      {
+        id: roleMap.member.id,
+        allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect],
+        deny: [
+          PermissionFlagsBits.Speak,
+          PermissionFlagsBits.Stream,
+          PermissionFlagsBits.UseSoundboard,
+          PermissionFlagsBits.UseExternalSounds,
+        ],
+      },
+      {
+        id: roleMap.headmod.id,
+        allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect],
+        deny: [PermissionFlagsBits.Speak, PermissionFlagsBits.Stream],
+      },
+      {
+        id: roleMap.mod.id,
+        allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect],
+        deny: [PermissionFlagsBits.Speak, PermissionFlagsBits.Stream],
+      },
+      {
+        id: roleMap.music_bot.id,
+        allow: [
+          PermissionFlagsBits.ViewChannel,
+          PermissionFlagsBits.Connect,
+          PermissionFlagsBits.Speak,
+          PermissionFlagsBits.PrioritySpeaker,
+        ],
+      },
+      {
+        id: client.user.id,
+        allow: [
+          PermissionFlagsBits.ViewChannel,
+          PermissionFlagsBits.Connect,
+          PermissionFlagsBits.Speak,
+          PermissionFlagsBits.PrioritySpeaker,
+        ],
+      },
+    ],
+  });
   await guild.channels.create({ name: '☕・Sohbet #1', type: ChannelType.GuildVoice, parent: voiceCat.id });
   await guild.channels.create({ name: '☕・Sohbet #2', type: ChannelType.GuildVoice, parent: voiceCat.id });
   await guild.channels.create({ name: '🐍・Farm & Zindan #1', type: ChannelType.GuildVoice, parent: voiceCat.id, userLimit: 8 });

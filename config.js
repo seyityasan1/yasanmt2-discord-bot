@@ -105,6 +105,13 @@ const ROLE_DEFINITIONS = [
     hoist: true,
     permissions: [],
   },
+  {
+    key: 'music_bot',
+    name: '🤖 Müzik Botu',
+    color: '#1DB954',
+    hoist: false,
+    permissions: [],
+  },
 
   // Metin2 Karakter Siniflari
   { key: 'class_ninja', name: '🗡️ Ninja', color: '#00CEC9', hoist: false, permissions: [] },
@@ -182,6 +189,8 @@ const TICKET_TYPES = {
 const STAFF_ROLE_KEYWORDS = ['YASAN (Kurucu)', 'Baş Moderatör', 'Moderatör'];
 const MEMBER_ROLE_NAME = '🐍 YASAN Topluluğu';
 const UNREGISTERED_ROLE_NAME = '🔒 Kayıtsız';
+const MUSIC_BOT_ROLE_NAME = '🤖 Müzik Botu';
+const MUSIC_CHANNEL_NAME = '🎵・7/24 Müzik';
 const JOIN_TO_CREATE_CHANNEL_NAME = '➕・Özel Oda Oluştur';
 
 module.exports = {
@@ -194,5 +203,7 @@ module.exports = {
   STAFF_ROLE_KEYWORDS,
   MEMBER_ROLE_NAME,
   UNREGISTERED_ROLE_NAME,
+  MUSIC_BOT_ROLE_NAME,
+  MUSIC_CHANNEL_NAME,
   JOIN_TO_CREATE_CHANNEL_NAME,
 };

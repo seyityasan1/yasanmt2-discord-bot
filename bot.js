@@ -30,6 +30,8 @@ const {
   STAFF_ROLE_KEYWORDS,
   MEMBER_ROLE_NAME,
   UNREGISTERED_ROLE_NAME,
+  MUSIC_BOT_ROLE_NAME,
+  MUSIC_CHANNEL_NAME,
   JOIN_TO_CREATE_CHANNEL_NAME,
 } = require('./config');
 
@@ -975,9 +977,32 @@ function attachListeners(client, hasMembersIntent) {
     setInterval(() => checkExpiredGiveaways(client), 5000);
   });
 
-  // Yeni üye katıldığında otomatik 🔒 Kayıtsız rolü ver ve #hos-geldiniz'e yaz
+  // Yeni üye (veya müzik botu) katıldığında rol ata
   client.on('guildMemberAdd', async (member) => {
     try {
+      // Sunucuya yeni bir bot (ör. müzik botu) eklendiyse Kayıtsız yapma, 🤖 Müzik Botu rolü ver!
+      if (member.user?.bot) {
+        const musicBotRole = findRoleByName(member.guild, MUSIC_BOT_ROLE_NAME);
+        if (musicBotRole) {
+          await member.roles.add(musicBotRole.id, 'YASAN MT2 Otomatik Müzik Botu İzni').catch(() => {});
+        }
+        const musicCh = member.guild.channels.cache.find(
+          (c) => c.type === ChannelType.GuildVoice && /müzik|muzik/i.test(c.name)
+        );
+        if (musicCh) {
+          await musicCh.permissionOverwrites
+            .edit(member.id, {
+              ViewChannel: true,
+              Connect: true,
+              Speak: true,
+              PrioritySpeaker: true,
+            })
+            .catch(() => {});
+        }
+        console.log(`🤖 Yeni bot (${member.user.tag}) için 🎵・7/24 Müzik konuşma izni otomatik tanımlandı.`);
+        return;
+      }
+
       const unregRole = findRoleByName(member.guild, UNREGISTERED_ROLE_NAME);
       if (unregRole) {
         await member.roles.add(unregRole.id, 'YASAN MT2 Yeni Üye (Kayıt Bekliyor)').catch(() => {});
@@ -1363,7 +1388,7 @@ function attachListeners(client, hasMembersIntent) {
         let targetVoice = chosenCh || member.voice?.channel || null;
         if (!targetVoice) {
           targetVoice = guild.channels.cache.find(
-            (c) => c.type === ChannelType.GuildVoice && /radyo/i.test(c.name)
+            (c) => c.type === ChannelType.GuildVoice && /müzik|muzik|radyo/i.test(c.name)
           );
         }
         if (!targetVoice) {
