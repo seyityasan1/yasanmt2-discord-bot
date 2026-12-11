@@ -1409,7 +1409,7 @@ function attachListeners(client, hasMembersIntent) {
           await sendLog(
             guild,
             new EmbedBuilder()
-              .setColor(COLORS.CYAN)
+              .setColor(COLORS.ICE)
               .setTitle('📻 7/24 Radyo Başlatıldı')
               .setDescription(
                 `**İstasyon:** ${session.stationName}\n**Oda:** <#${targetVoice.id}>\n**Ses:** %${session.volume}\n**Başlatan:** <@${user.id}>`
@@ -1449,7 +1449,7 @@ function attachListeners(client, hasMembersIntent) {
         }
         const startedUnix = Math.floor(st.startedAt / 1000);
         const embed = new EmbedBuilder()
-          .setColor(COLORS.CYAN)
+          .setColor(COLORS.ICE)
           .setTitle(`📻 Canlı Yayın: ${st.stationName}`)
           .setDescription(
             `🔊 **Ses Odası:** <#${st.channelId}>\n` +
