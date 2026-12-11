@@ -1,4 +1,7 @@
 require('dotenv').config();
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
 const http = require('http');
 const {
   Client,
@@ -533,7 +536,8 @@ async function restoreCloudBackup(client) {
   try {
     const localGiveaways = loadGiveaways();
     const localState = loadState();
-    const needsRestore = localGiveaways.length === 0 || !localState.youtubeInitialized;
+    const needsRestore =
+      localGiveaways.length === 0 || !localState.youtubeInitialized || !localState.botAvatarHash;
     if (!needsRestore) return;
 
     const logCh = findBackupChannel(client);
@@ -552,9 +556,19 @@ async function restoreCloudBackup(client) {
       saveGiveaways(backup.giveaways);
       restoredParts.push(`${backup.giveaways.length} çekiliş`);
     }
-    if (!localState.youtubeInitialized && backup.feedState && typeof backup.feedState === 'object') {
-      saveState({ ...localState, ...backup.feedState });
-      restoredParts.push('YouTube/IG hafızası');
+    if (backup.feedState && typeof backup.feedState === 'object') {
+      const merged = { ...localState };
+      let updated = false;
+      if (!localState.youtubeInitialized && backup.feedState.youtubeInitialized) {
+        Object.assign(merged, backup.feedState);
+        restoredParts.push('YouTube/IG hafızası');
+        updated = true;
+      }
+      if (!localState.botAvatarHash && backup.feedState.botAvatarHash) {
+        merged.botAvatarHash = backup.feedState.botAvatarHash;
+        updated = true;
+      }
+      if (updated) saveState(merged);
     }
 
     if (restoredParts.length > 0) {
@@ -562,6 +576,26 @@ async function restoreCloudBackup(client) {
     }
   } catch (err) {
     console.log(`⚠️ Bulut yedek geri yükleme uyarısı: ${err.message}`);
+  }
+}
+
+const BOT_AVATAR_PATH = path.join(__dirname, 'assets', 'bot-avatar.jpg');
+
+async function syncBotAvatar(client) {
+  try {
+    if (!fs.existsSync(BOT_AVATAR_PATH)) return;
+    const buf = fs.readFileSync(BOT_AVATAR_PATH);
+    const hash = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 16);
+    const state = loadState();
+    if (state.botAvatarHash === hash) return;
+
+    await client.user.setAvatar(buf);
+    state.botAvatarHash = hash;
+    saveState(state);
+    await saveCloudBackupNow(client);
+    console.log(`🖼️ Bot profil fotoğrafı yeni YASAN BOT tasarımıyla güncellendi! (hash: ${hash})`);
+  } catch (err) {
+    console.log(`⚠️ Bot profil fotoğrafı güncelleme uyarısı: ${err.message}`);
   }
 }
 
@@ -859,6 +893,9 @@ function attachListeners(client, hasMembersIntent) {
 
     // Render vb. geçici disklerde önceki çekiliş & video hafızasını #log-kayitlari'ndan geri yükle
     await restoreCloudBackup(client);
+
+    // Yeni bot profil fotoğrafı eklendiyse tek seferlik otomatik uygula
+    await syncBotAvatar(client);
 
     // Feed & Çekiliş zamanlayıcılarını başlat
     await pollFeeds(client);
