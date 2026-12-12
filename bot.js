@@ -321,7 +321,7 @@ const SLASH_COMMANDS = [
     .addStringOption((opt) =>
       opt
         .setName('istasyon')
-        .setDescription('İstasyon seç (0 Kasma olanlar Render’da sıfır donmayla çalar!)')
+        .setDescription('İstasyon seç (0 Kasma olanlar sıfır CPU ile 7/24 donmadan çalar!)')
         .setRequired(false)
         .addChoices(
           ...Object.values(RADIO_STATIONS).map((s) => ({ name: s.name, value: s.key }))

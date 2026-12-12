@@ -147,19 +147,68 @@ const DATA_DIR = path.join(__dirname, 'data');
 const RADIO_FILE = path.join(DATA_DIR, 'radio.json');
 
 const RADIO_STATIONS = {
+  cityhits: {
+    key: 'cityhits',
+    name: '🌟 City Radio (Güncel Yabancı Top 40 — 0 Kasma)',
+    url: 'https://play.global.audio/city.opus',
+    directOpus: true,
+    fallbacks: ['https://icecast.err.ee/r2pop.opus', 'https://play.global.audio/nrj.opus'],
+  },
+  energyhits: {
+    key: 'energyhits',
+    name: '🔥 NRJ / Energy (Yabancı Hit & Parti — 0 Kasma)',
+    url: 'https://play.global.audio/nrj.opus',
+    directOpus: true,
+    fallbacks: ['http://stream.radioreklama.bg/nrj.opus', 'https://play.global.audio/city.opus'],
+  },
+  novahouse: {
+    key: 'novahouse',
+    name: '🌊 Radio Nova (Deep & Vocal House — 0 Kasma)',
+    url: 'https://play.global.audio/nova.opus',
+    directOpus: true,
+    fallbacks: ['https://dancewave.online/dance.opus'],
+  },
+  r2pop: {
+    key: 'r2pop',
+    name: '🎵 R2 Pop (Reklamsız Yabancı Pop — 0 Kasma)',
+    url: 'https://icecast.err.ee/r2pop.opus',
+    directOpus: true,
+    fallbacks: ['https://play.global.audio/city.opus'],
+  },
+  r2rap: {
+    key: 'r2rap',
+    name: '🎤 R2 Rap (Yabancı Hip-Hop & Rap — 0 Kasma)',
+    url: 'https://icecast.err.ee/r2p.opus',
+    directOpus: true,
+    fallbacks: ['https://icecast.err.ee/r2alternatiiv.opus'],
+  },
+  cyberclub: {
+    key: 'cyberclub',
+    name: '⚡ CYBERStacja (EDM / DJ Mix — 0 Kasma)',
+    url: 'https://sc.cyberstacja.pl/listen/cyberstacja/radio.opus',
+    directOpus: true,
+    fallbacks: ['https://dancewave.online/dance.opus'],
+  },
   dancewave: {
     key: 'dancewave',
-    name: '🔥 Dance Wave! (Club/EDM — 0 Kasma)',
+    name: '💃 Dance Wave! (Club/EDM — 0 Kasma)',
     url: 'https://dancewave.online/dance.opus',
     directOpus: true,
     fallbacks: ['https://retro.dancewave.online/retrodance.opus'],
   },
   danceretro: {
     key: 'danceretro',
-    name: '⚡ Dance Retro (2000s Club — 0 Kasma)',
+    name: '🪩 Dance Retro (2000s Club — 0 Kasma)',
     url: 'https://retro.dancewave.online/retrodance.opus',
     directOpus: true,
     fallbacks: ['https://dancewave.online/dance.opus'],
+  },
+  nightwave: {
+    key: 'nightwave',
+    name: '🌙 Nightwave Plaza (Lo-Fi / Chill — 0 Kasma)',
+    url: 'https://radio.plaza.one/opus',
+    directOpus: true,
+    fallbacks: ['https://stream.nightride.fm/chillsynth.ogg'],
   },
   darksynth: {
     key: 'darksynth',
