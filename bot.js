@@ -88,6 +88,7 @@ const scheduler = new Scheduler();
   require('./src/modules/polls'),
   require('./src/modules/suggestions'),
   require('./src/modules/moderation'),
+  require('./src/modules/helpGuide'),
   analyticsHealthMod,
 ].forEach((m) => router.register(m));
 
@@ -1702,12 +1703,14 @@ function attachListeners(client, hasMembersIntent) {
             nick,
             server: srv,
           });
+          const helpCh = findTextChannel(guild, 'nasil-kullanilir');
           return interaction.reply({
             content:
               `✅ **Kayıt tamamlandı, aramıza hoş geldin!**\n` +
               (updatedNick ? `🏷️ Sunucu adın: **${updatedNick}**\n` : '') +
               `🔓 Tüm Metin2 TR, +Basma, Video/Reels, Sohbet ve Sesli odalar açıldı!\n` +
-              (rolesCh ? `👉 Sınıfını, bayrağını ve video bildirimlerini almak için <#${rolesCh.id}> kanalına geçebilirsin.\n` : '') +
+              (helpCh ? `📖 Sunucudaki tüm özellikleri 10 saniyede görmek için: <#${helpCh.id}> *(veya \`/yardim\`)*\n` : '') +
+              (rolesCh ? `👉 Sınıfını, bayrağını ve video bildirimlerini almak için: <#${rolesCh.id}>\n` : '') +
               (generalCh ? `💬 Sohbet için: <#${generalCh.id}>` : ''),
             flags: MessageFlags.Ephemeral,
           });
@@ -1864,10 +1867,12 @@ function attachListeners(client, hasMembersIntent) {
     if (customId === 'yasan_register_quick') {
       try {
         const { rolesCh, generalCh } = await completeMemberRegistration(guild, member, {});
+        const helpCh = findTextChannel(guild, 'nasil-kullanilir');
         return interaction.reply({
           content:
             `✅ **Hızlı kaydın tamamlandı, hoş geldin!**\n` +
             `🔓 Tüm Metin2 TR, +Basma, Video/Reels, Sohbet ve Sesli odalar açıldı!\n` +
+            (helpCh ? `📖 Sunucudaki tüm özellikleri 10 saniyede görmek için: <#${helpCh.id}> *(veya \`/yardim\`)*\n` : '') +
             (rolesCh ? `👉 Bildirimlerini ve sınıfını seçmek için: <#${rolesCh.id}>\n` : '') +
             (generalCh ? `💬 Sohbet için: <#${generalCh.id}>` : ''),
           flags: MessageFlags.Ephemeral,
