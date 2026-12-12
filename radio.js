@@ -352,13 +352,19 @@ function detectInputFormat(contentType, url) {
 async function openAudioStream(urls, abortController) {
   let lastErr = null;
   for (const candidateUrl of urls) {
+    // Sadece ilk HTTP bağlantı/header beklemesi için 12sn zaman aşımı;
+    // bağlantı kurulup HTTP 200 gelince timer HEMEN temizlenir (canlı yayın asla 12sn'de kesilmez!)
+    let timedOut = false;
+    const connectTimer = setTimeout(() => {
+      timedOut = true;
+      try {
+        abortController.abort();
+      } catch {}
+    }, 12_000);
+
     try {
-      const combinedSignal =
-        typeof AbortSignal.any === 'function'
-          ? AbortSignal.any([abortController.signal, AbortSignal.timeout(12_000)])
-          : abortController.signal;
       const res = await fetch(candidateUrl, {
-        signal: combinedSignal,
+        signal: abortController.signal,
         redirect: 'follow',
         headers: {
           'User-Agent':
@@ -367,6 +373,8 @@ async function openAudioStream(urls, abortController) {
           'Icy-MetaData': '0',
         },
       });
+      clearTimeout(connectTimer);
+
       if (!res.ok || !res.body) {
         await res.body?.cancel().catch(() => {});
         lastErr = new Error(`HTTP ${res.status} (${candidateUrl})`);
@@ -376,9 +384,11 @@ async function openAudioStream(urls, abortController) {
       const contentType = res.headers.get('content-type') || '';
       return { res, finalUrl: res.url || candidateUrl, contentType };
     } catch (err) {
-      if (abortController.signal.aborted) throw err;
-      lastErr = err;
-      console.log(`⚠️ Radyo bağlantı denemesi başarısız (${candidateUrl}): ${err.message}`);
+      clearTimeout(connectTimer);
+      if (abortController.signal.aborted && !timedOut) throw err;
+      lastErr = timedOut ? new Error(`Bağlantı zaman aşımı (12sn): ${candidateUrl}`) : err;
+      console.log(`⚠️ Radyo bağlantı denemesi başarısız (${candidateUrl}): ${lastErr.message}`);
+      if (timedOut) break;
     }
   }
   throw lastErr || new Error('Radyo akışı açılamadı');
