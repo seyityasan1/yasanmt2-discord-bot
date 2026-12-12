@@ -29,16 +29,19 @@ function saveGiveaways(list) {
 
 /**
  * Türkçe ve İngilizce süre stringlerini milisaniyeye çevirir.
- * Örnekler: "30sn", "30s", "15dk", "15m", "2sa", "2s", "2h", "1g", "1d", "1sa 30dk", "2g 12sa"
+ * Örnekler: "30sn", "30s", "15dk", "15m", "2sa", "2h", "1g", "1d", "1sa 30dk", "2g 12sa"
  */
 function parseDurationMs(input) {
   const raw = (input || '').toLowerCase().trim();
   if (!raw) return null;
 
-  // Sadece sayı girilmişse dakika kabul et (örn. "10" => 10 dk)
+  const MAX_MS = 30 * 24 * 60 * 60 * 1000;
+
+  // Sadece sayı girilmişse dakika kabul et (örn. "10" => 10 dk, en fazla 30 gün)
   if (/^\d+$/.test(raw)) {
     const mins = Number(raw);
-    return mins > 0 ? mins * 60 * 1000 : null;
+    const ms = mins * 60 * 1000;
+    return mins > 0 && ms <= MAX_MS ? ms : null;
   }
 
   const re = /(\d+)\s*(gün|gun|g|d|day|days|saat|sa|h|hr|hrs|hour|hours|dakika|dk|m|min|mins|minute|minutes|saniye|sn|sec|secs|s)\b/gi;
@@ -62,24 +65,32 @@ function parseDurationMs(input) {
   }
 
   if (!matched || totalMs < 10_000) return null; // En az 10 saniye
-  // Maksimum 30 gün
-  if (totalMs > 30 * 24 * 60 * 60 * 1000) return null;
+  if (totalMs > MAX_MS) return null; // En fazla 30 gün
   return totalMs;
 }
 
 /**
  * Kriptografik olarak adil (crypto.randomInt) benzersiz kazanan seçimi.
+ * Opsiyonel weightMap (userId -> 1|2|3...) ile VIP / Mağaza 2x bilet desteği sunar.
  */
-function pickRandomWinners(participants, count, excludeIds = []) {
+function pickRandomWinners(participants, count, excludeIds = [], weightMap = null) {
   const excludeSet = new Set(excludeIds);
-  const pool = [...new Set(participants)].filter((id) => !excludeSet.has(id));
+  const uniqueUsers = [...new Set(participants)].filter((id) => !excludeSet.has(id));
   const winners = [];
-  const target = Math.min(Math.max(1, count), pool.length);
+  const target = Math.min(Math.max(1, count), uniqueUsers.length);
 
-  for (let i = 0; i < target; i++) {
+  // Ağırlıklı havuz (her kazanan seçilince tüm biletleri havuzdan çıkarılır)
+  let pool = [];
+  for (const id of uniqueUsers) {
+    const w = weightMap && Number(weightMap[id]) > 1 ? Math.min(5, Math.floor(Number(weightMap[id]))) : 1;
+    for (let k = 0; k < w; k++) pool.push(id);
+  }
+
+  for (let i = 0; i < target && pool.length > 0; i++) {
     const idx = crypto.randomInt(0, pool.length);
-    winners.push(pool[idx]);
-    pool.splice(idx, 1);
+    const chosen = pool[idx];
+    winners.push(chosen);
+    pool = pool.filter((id) => id !== chosen);
   }
   return winners;
 }

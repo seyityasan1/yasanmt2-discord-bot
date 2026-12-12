@@ -19,6 +19,7 @@ const {
   ActivityType,
   MessageFlags,
   AttachmentBuilder,
+  Options,
 } = require('discord.js');
 
 const {
@@ -63,6 +64,35 @@ const {
   shutdownAllRadios,
 } = require('./radio');
 
+// Modüler çekirdek & 11 yeni eklenti modülü (sıfır bozulma izole mimari)
+const { getDb, closeDb } = require('./src/core/db');
+const { installGlobalErrorHandlers, isValidHttpUrl, safeReply } = require('./src/core/guards');
+const { Scheduler } = require('./src/core/scheduler');
+const { ModuleRouter } = require('./src/core/router');
+const { getGiveawayTickets, consumeGiveawayTicket } = require('./src/core/profiles');
+
+const analyticsHealthMod = require('./src/modules/analyticsHealth');
+const router = new ModuleRouter();
+const scheduler = new Scheduler();
+[
+  require('./src/modules/metin2News'),
+  require('./src/modules/metin2Wiki'),
+  require('./src/modules/bossParty'),
+  require('./src/modules/metin2Guide'),
+  require('./src/modules/economyBlacksmith'),
+  require('./src/modules/leveling'),
+  require('./src/modules/oxAndRecords'),
+  require('./src/modules/youtubeLive'),
+  require('./src/modules/clipSubmit'),
+  require('./src/modules/radioControl'),
+  require('./src/modules/polls'),
+  require('./src/modules/suggestions'),
+  require('./src/modules/moderation'),
+  analyticsHealthMod,
+].forEach((m) => router.register(m));
+
+installGlobalErrorHandlers();
+
 const TOKEN = process.argv[2] || process.env.DISCORD_TOKEN;
 
 if (!TOKEN || TOKEN === 'BURAYA_BOT_TOKENINI_YAPISTIR') {
@@ -74,19 +104,25 @@ const YOUTUBE_URL = (process.env.YOUTUBE_URL || 'https://youtube.com/@yasanmt2')
 const YOUTUBE_CHANNEL_ID_ENV = (process.env.YOUTUBE_CHANNEL_ID || '').trim();
 const INSTAGRAM_HANDLE = (process.env.INSTAGRAM_HANDLE || 'yasanmt2').replace(/^@/, '').trim();
 const INSTAGRAM_RSS_URL = (process.env.INSTAGRAM_RSS_URL || '').trim();
-const CHECK_MINUTES = Math.max(1, Number(process.env.CHECK_INTERVAL_MINUTES || 3));
+const parsedCheckMin = Number(process.env.CHECK_INTERVAL_MINUTES);
+const CHECK_MINUTES = Number.isFinite(parsedCheckMin) && parsedCheckMin >= 1 ? parsedCheckMin : 3;
 const HTTP_PORT = Number(process.env.PORT || process.env.WEBHOOK_PORT || 0);
 const WEBHOOK_SECRET = (process.env.WEBHOOK_SECRET || '').trim();
 const BACKUP_MARKER = '📦 [YASAN_BOT_YEDEK]';
 
-// Geçici özel ses odaları, duyuru modal oturumları ve aktif client referansı
+// Geçici özel ses odaları, kilitler ve aktif client referansı
 const tempVoiceChannels = new Set();
 const pendingAnnouncements = new Map();
+const creatingTickets = new Set();
+const finishingGiveaways = new Set();
+const giveawayEditTimers = new Map();
+let pollingFeeds = false;
 let igWarnedOnce = false;
 let activeClient = null;
 let httpServer = null;
 let cloudBackupTimer = null;
 let cloudBackupInFlight = false;
+let cloudBackupPendingResync = false;
 
 // =========================================================================
 // SLASH KOMUT TANIMLARI
@@ -233,6 +269,12 @@ const SLASH_COMMANDS = [
           { name: '@here (Aktifler)', value: 'here' },
           { name: 'Etiketsiz', value: 'none' }
         )
+    )
+    .addRoleOption((opt) =>
+      opt.setName('gerekli_rol').setDescription('Sadece bu role sahip olanlar katılsın (opsiyonel)').setRequired(false)
+    )
+    .addRoleOption((opt) =>
+      opt.setName('bonus_rol').setDescription('Bu role sahip olanlar 2x kazanma şansıyla katılsın (opsiyonel)').setRequired(false)
     ),
 
   new SlashCommandBuilder()
@@ -469,6 +511,9 @@ async function completeMemberRegistration(guild, member, { nick = '', server = '
 // OTOMATİK YOUTUBE & INSTAGRAM TAKİP DÖNGÜSÜ
 // =========================================================================
 async function pollFeeds(client) {
+  if (pollingFeeds) return;
+  pollingFeeds = true;
+  try {
   const state = loadState();
   let stateChanged = false;
 
@@ -557,6 +602,9 @@ async function pollFeeds(client) {
   if (stateChanged) {
     saveState(state);
     scheduleCloudBackup(client);
+  }
+  } finally {
+    pollingFeeds = false;
   }
 }
 
@@ -668,8 +716,13 @@ async function syncBotAvatar(client) {
 }
 
 async function saveCloudBackupNow(client) {
-  if (!client || !client.isReady() || cloudBackupInFlight) return;
+  if (!client || !client.isReady()) return;
+  if (cloudBackupInFlight) {
+    cloudBackupPendingResync = true;
+    return;
+  }
   cloudBackupInFlight = true;
+  cloudBackupPendingResync = false;
   try {
     const logCh = findBackupChannel(client);
     if (!logCh) return;
@@ -680,7 +733,7 @@ async function saveCloudBackupNow(client) {
       feedState: loadState(),
       radioConfig: loadRadioConfig(),
     };
-    const file = new AttachmentBuilder(Buffer.from(JSON.stringify(payload, null, 2), 'utf8'), {
+    const file = new AttachmentBuilder(Buffer.from(JSON.stringify(payload), 'utf8'), {
       name: 'yasan-backup.json',
     });
     const activeCount = payload.giveaways.filter((g) => !g.ended).length;
@@ -699,6 +752,10 @@ async function saveCloudBackupNow(client) {
     console.log(`⚠️ Bulut yedek kaydetme uyarısı: ${err.message}`);
   } finally {
     cloudBackupInFlight = false;
+    if (cloudBackupPendingResync) {
+      cloudBackupPendingResync = false;
+      scheduleCloudBackup(client);
+    }
   }
 }
 
@@ -739,7 +796,11 @@ function startHttpServer() {
       res.writeHead(404);
       return res.end('Not Found');
     }
-    if (WEBHOOK_SECRET && req.headers['x-webhook-secret'] !== WEBHOOK_SECRET) {
+    if (!WEBHOOK_SECRET) {
+      res.writeHead(403);
+      return res.end('Webhook disabled (WEBHOOK_SECRET not configured)');
+    }
+    if (req.headers['x-webhook-secret'] !== WEBHOOK_SECRET) {
       res.writeHead(401);
       return res.end('Unauthorized');
     }
@@ -774,6 +835,10 @@ function startHttpServer() {
         res.end(err.message);
       }
     });
+  });
+
+  httpServer.on('error', (err) => {
+    console.log(`⚠️ HTTP sunucu uyarısı (port ${HTTP_PORT}): ${err.message}`);
   });
 
   httpServer.listen(HTTP_PORT, '0.0.0.0', () => {
@@ -845,49 +910,70 @@ function buildGiveawayRow(gw) {
 }
 
 async function finishGiveaway(client, gw, allGiveaways) {
-  if (gw.ended) return false;
-  gw.ended = true;
-  gw.endedAt = Date.now();
-  gw.winners = pickRandomWinners(gw.participants || [], gw.winnerCount || 1);
-  saveGiveaways(allGiveaways);
-  scheduleCloudBackup(client);
-
+  if (gw.ended || finishingGiveaways.has(gw.messageId)) return false;
+  finishingGiveaways.add(gw.messageId);
   try {
-    const guild = client.guilds.cache.get(gw.guildId);
+    // Güncel listeyi tekrar okuyup katılımcı ezilmesini engelle
+    const freshList = loadGiveaways();
+    const freshGw = freshList.find((g) => g.messageId === gw.messageId) || gw;
+    if (freshGw.ended) return false;
+
+    freshGw.ended = true;
+    freshGw.endedAt = Date.now();
+    freshGw.winners = pickRandomWinners(freshGw.participants || [], freshGw.winnerCount || 1, [], freshGw.weights || null);
+    gw.ended = true;
+    gw.winners = freshGw.winners;
+    saveGiveaways(freshList);
+    scheduleCloudBackup(client);
+
+    const guild = client.guilds.cache.get(freshGw.guildId);
     if (!guild) return true;
-    const ch = guild.channels.cache.get(gw.channelId) || (await guild.channels.fetch(gw.channelId).catch(() => null));
+    const ch = guild.channels.cache.get(freshGw.channelId) || (await guild.channels.fetch(freshGw.channelId).catch(() => null));
     if (!ch) return true;
 
-    const msg = await ch.messages.fetch(gw.messageId).catch(() => null);
+    const msg = await ch.messages.fetch(freshGw.messageId).catch(() => null);
     if (msg) {
-      await msg.edit({ embeds: [buildGiveawayEmbed(gw)], components: [buildGiveawayRow(gw)] }).catch(() => {});
+      await msg.edit({ embeds: [buildGiveawayEmbed(freshGw)], components: [buildGiveawayRow(freshGw)] }).catch(() => {});
     }
 
     const supportCh = findTextChannel(guild, 'destek-ve-iletisim');
-    if (gw.winners.length > 0) {
-      const mentions = gw.winners.map((id) => `<@${id}>`).join(' ');
+    if (freshGw.winners.length > 0) {
+      const mentions = freshGw.winners.map((id) => `<@${id}>`).join(' ');
       const winEmbed = new EmbedBuilder()
         .setColor(COLORS.GOLD)
         .setTitle('🎉 ÇEKİLİŞ KAZANANI AÇIKLANDI!')
         .setDescription(
-          `Tebrikler ${mentions}! **${gw.prize}** ödülünü kazandın! 🏆\n\n` +
+          `Tebrikler ${mentions}! **${freshGw.prize}** ödülünü kazandın! 🏆\n\n` +
             (supportCh
               ? `📩 Ödülünü teslim almak için <#${supportCh.id}> kanalından destek talebi açabilirsin.`
               : '📩 Ödülünü teslim almak için yetkililerle iletişime geçebilirsin.')
         )
-        .setFooter({ text: `Toplam ${(gw.participants || []).length} katılımcı arasından adil olarak seçildi • YASAN MT2` })
+        .setFooter({ text: `Toplam ${(freshGw.participants || []).length} katılımcı arasından adil olarak seçildi • YASAN MT2` })
         .setTimestamp();
       if (msg) {
-        await msg.reply({ content: `🎉 ${mentions}`, embeds: [winEmbed] });
+        await msg.reply({ content: `🎉 ${mentions}`, embeds: [winEmbed] }).catch(() => {});
       } else {
-        await ch.send({ content: `🎉 ${mentions}`, embeds: [winEmbed] });
+        await ch.send({ content: `🎉 ${mentions}`, embeds: [winEmbed] }).catch(() => {});
+      }
+
+      // Kazananlara otomatik DM bildirimi (Çekiliş 2.0)
+      for (const winnerId of freshGw.winners) {
+        client.users
+          .fetch(winnerId)
+          .then((u) =>
+            u.send(
+              `🎉 **TEBRİKLER!** **${guild.name}** sunucusundaki **${freshGw.prize}** çekilişini kazandın! 🏆\n` +
+                (supportCh ? `📩 Ödülünü teslim almak için sunucudaki <#${supportCh.id}> kanalından talep açabilirsin.` : '')
+            )
+          )
+          .catch(() => {});
       }
     } else {
       const noWinEmbed = new EmbedBuilder()
         .setColor(COLORS.RED)
-        .setDescription(`😔 **${gw.prize}** çekilişi sona erdi ancak katılım olmadığı için kazanan seçilemedi.`);
-      if (msg) await msg.reply({ embeds: [noWinEmbed] });
-      else await ch.send({ embeds: [noWinEmbed] });
+        .setDescription(`😔 **${freshGw.prize}** çekilişi sona erdi ancak katılım olmadığı için kazanan seçilemedi.`);
+      if (msg) await msg.reply({ embeds: [noWinEmbed] }).catch(() => {});
+      else await ch.send({ embeds: [noWinEmbed] }).catch(() => {});
     }
 
     await sendLog(
@@ -896,15 +982,17 @@ async function finishGiveaway(client, gw, allGiveaways) {
         .setColor(COLORS.GOLD)
         .setTitle('🏆 Çekiliş Tamamlandı')
         .setDescription(
-          `**Ödül:** ${gw.prize}\n` +
-            `**Katılımcı:** ${(gw.participants || []).length}\n` +
-            `**Kazanan(lar):** ${gw.winners.length > 0 ? gw.winners.map((id) => `<@${id}>`).join(', ') : 'Yok'}\n` +
-            `**Mesaj ID:** \`${gw.messageId}\``
+          `**Ödül:** ${freshGw.prize}\n` +
+            `**Katılımcı:** ${(freshGw.participants || []).length}\n` +
+            `**Kazanan(lar):** ${freshGw.winners.length > 0 ? freshGw.winners.map((id) => `<@${id}>`).join(', ') : 'Yok'}\n` +
+            `**Mesaj ID:** \`${freshGw.messageId}\``
         )
         .setTimestamp()
     );
   } catch (err) {
     console.log(`⚠️ Çekiliş bitirme uyarısı (${gw.messageId}):`, err.message);
+  } finally {
+    finishingGiveaways.delete(gw.messageId);
   }
   return true;
 }
@@ -926,22 +1014,85 @@ async function checkExpiredGiveaways(client) {
   }
 }
 
+// Kayıt Kapısı korumalı geçici özel ses odası oluşturucu (SQLite kalıcı takipli)
+async function createProtectedTempVoice(guild, name, ownerId, userLimit = 8, parentId = null) {
+  try {
+    const voiceCat =
+      (parentId ? guild.channels.cache.get(parentId) : null) ||
+      guild.channels.cache.find((c) => c.type === ChannelType.GuildCategory && /sesli/i.test(c.name));
+
+    // Üst kategori izinlerini (Kayıt Kapısı dahil!) koru + oda sahibini ekle
+    const inherited = voiceCat
+      ? [...voiceCat.permissionOverwrites.cache.values()]
+          .filter((ow) => ow.id !== ownerId)
+          .map((ow) => ({ id: ow.id, type: ow.type, allow: ow.allow.bitfield, deny: ow.deny.bitfield }))
+      : [
+          {
+            id: guild.roles.everyone.id,
+            deny: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect],
+          },
+        ];
+
+    inherited.push({
+      id: ownerId,
+      allow: [
+        PermissionFlagsBits.ViewChannel,
+        PermissionFlagsBits.ManageChannels,
+        PermissionFlagsBits.MoveMembers,
+        PermissionFlagsBits.Connect,
+        PermissionFlagsBits.Speak,
+      ],
+    });
+
+    const tempCh = await guild.channels.create({
+      name,
+      type: ChannelType.GuildVoice,
+      parent: voiceCat ? voiceCat.id : undefined,
+      userLimit,
+      permissionOverwrites: inherited,
+    });
+    tempVoiceChannels.add(tempCh.id);
+    getDb()
+      .prepare('INSERT OR REPLACE INTO temp_voice_channels (channel_id, guild_id, owner_id, created_at) VALUES (?, ?, ?, ?)')
+      .run(tempCh.id, guild.id, ownerId, Date.now());
+    return tempCh;
+  } catch (err) {
+    console.log(`⚠️ Korumalı özel ses odası oluşturulamadı: ${err.message}`);
+    return null;
+  }
+}
+
 // =========================================================================
 // BOT OLAYLARINI BAĞLA VE BAŞLAT (Privileged Intent Otomatik Yedekli!)
 // =========================================================================
 function attachListeners(client, hasMembersIntent) {
+  const ctx = {
+    client,
+    db: getDb(),
+    router,
+    scheduler,
+    sendLog,
+    findTextChannel,
+    findRoleByName,
+    scheduleCloudBackup: () => scheduleCloudBackup(client),
+    createProtectedTempVoice,
+  };
+
+  client.on('error', (err) => {
+    console.error('🛡️ [Discord Client Error]:', err?.message || err);
+  });
+
   client.once('clientReady', async () => {
+    const ALL_SLASH_COMMANDS = [...SLASH_COMMANDS, ...router.getCommandPayloads()];
     console.log(`\n🟢 YASAN MT2 Resmi Botu (${client.user.tag}) AKTİF!`);
+    console.log(`   • Modüler Çekirdek & SQLite (node:sqlite): AKTİF (${router.modules.length} modül, ${ALL_SLASH_COMMANDS.length} slash komutu)`);
     console.log('   • Kayıt Kapısı (Kayıtsız -> Kayıtlı Üye): HAZIR');
-    console.log('   • Rol Seçim Butonları (Bildirim / Sınıf / Bayrak): HAZIR');
-    console.log('   • Özel Ticket Sistemi & Özel Ses Odaları: HAZIR');
-    console.log(`   • Otomatik YouTube/Shorts & Instagram Takibi (her ${CHECK_MINUTES} dk): AKTİF`);
+    console.log('   • Rol Seçim Butonları, Ticket HTML Dökümü & Korumalı Ses Odaları: HAZIR');
+    console.log(`   • Otomatik YouTube/Shorts, Canlı Yayın, Metin2 TR Resmi RSS & IG: AKTİF`);
     if (hasMembersIntent) {
-      console.log('   • Yeni Gelenlere Otomatik 🔒 Kayıtsız Rolü & Hoş Geldin: AKTİF');
+      console.log('   • Yeni Gelenlere Otomatik 🔒 Kayıtsız, Anti-Raid & Davet Takibi: AKTİF');
     } else {
-      console.log(
-        '   ℹ️ Not: Yeni gelene otomatik "🔒 Kayıtsız" rolü + hoş geldin mesajı için Discord Developer Portal -> Bot -> "Server Members Intent" açabilirsin (Kayıt Kapısı şu an da tamamen çalışıyor!).'
-      );
+      console.log('   ℹ️ Server Members Intent kapalı — yedek mod aktif.');
     }
 
     client.user.setPresence({
@@ -949,32 +1100,58 @@ function attachListeners(client, hasMembersIntent) {
       activities: [{ name: 'YASAN MT2 | Metin2 TR 🐍', type: ActivityType.Watching }],
     });
 
-    // Slash komutlarını tüm sunuculara anında kaydet
+    // Tüm 38 slash komutunu sunuculara anında kaydet
     for (const [, guild] of client.guilds.cache) {
       try {
-        await guild.commands.set(SLASH_COMMANDS);
-        console.log(
-          `   ⚡ Slash komutları yüklendi (${guild.name}): /duyuru, /yayin-ac, /video-paylas, /reels-paylas, /son-videoyu-paylas, /kayit-et, /cekilis-olustur, /cekilis-bitir, /cekilis-yeniden-cek, /radyo-cal, /radyo-durdur, /radyo-durum`
-        );
+        await guild.commands.set(ALL_SLASH_COMMANDS);
+        console.log(`   ⚡ ${ALL_SLASH_COMMANDS.length} Slash komutu yüklendi (${guild.name})!`);
       } catch (err) {
         console.log(`   ⚠️ Slash komut kaydı uyarısı (${guild.name}): ${err.message}`);
       }
     }
 
-    // Render vb. geçici disklerde önceki çekiliş, radyo & video hafızasını #log-kayitlari'ndan geri yükle
-    await restoreCloudBackup(client);
+    // Önceki restart'tan boşta kalmış geçici ses odalarını temizle
+    try {
+      const savedTemps = getDb().prepare('SELECT channel_id, guild_id FROM temp_voice_channels').all();
+      for (const row of savedTemps) {
+        tempVoiceChannels.add(row.channel_id);
+        const g = client.guilds.cache.get(row.guild_id);
+        const ch = g?.channels?.cache?.get(row.channel_id);
+        if (!ch) {
+          getDb().prepare('DELETE FROM temp_voice_channels WHERE channel_id = ?').run(row.channel_id);
+          tempVoiceChannels.delete(row.channel_id);
+        } else if (ch.members.size === 0) {
+          await ch.delete('YASAN MT2: Restart sonrası boş geçici oda temizliği').catch(() => {});
+          getDb().prepare('DELETE FROM temp_voice_channels WHERE channel_id = ?').run(row.channel_id);
+          tempVoiceChannels.delete(row.channel_id);
+        }
+      }
+    } catch {}
 
-    // Yeni bot profil fotoğrafı eklendiyse tek seferlik otomatik uygula
+    // Render / bulut yedeği geri yükle & profil avatarını kontrol et
+    await restoreCloudBackup(client);
     await syncBotAvatar(client);
 
-    // Daha önce açık bırakılmış 7/24 radyo varsa otomatik devam ettir
+    // 7/24 radyoyu kaldığı yerden devam ettir
     resumeSavedRadios(client, () => scheduleCloudBackup(client)).catch(() => {});
 
-    // Feed & Çekiliş zamanlayıcılarını başlat
-    await pollFeeds(client);
-    setInterval(() => pollFeeds(client), CHECK_MINUTES * 60 * 1000);
-    await checkExpiredGiveaways(client);
-    setInterval(() => checkExpiredGiveaways(client), 5000);
+    // Tüm yeni eklenti modüllerini başlat (Metin2 TR RSS, YouTube Live, Ses XP, Davet/RAM İzleyici)
+    await router.initAll(ctx);
+
+    // Feed & Çekiliş zamanlayıcılarını çakışma korumalı scheduler ile başlat
+    scheduler.register('feeds-poll', CHECK_MINUTES * 60 * 1000, () => pollFeeds(client), { runImmediately: true });
+    scheduler.register('giveaways-check', 5000, () => checkExpiredGiveaways(client), { runImmediately: true });
+    scheduler.register('pending-announcements-prune', 10 * 60 * 1000, () => {
+      const now = Date.now();
+      for (const [k, v] of pendingAnnouncements) {
+        if (now - (v.createdAt || 0) > 15 * 60 * 1000) pendingAnnouncements.delete(k);
+      }
+    });
+  });
+
+  // Sohbet XP modülü (mesaj içeriğini okumaz, sadece ayrıcalıksız GuildMessages kullanır!)
+  client.on('messageCreate', async (message) => {
+    await router.dispatchMessage(message, ctx);
   });
 
   // Yeni üye (veya müzik botu) katıldığında rol ata
@@ -1025,17 +1202,25 @@ function attachListeners(client, hasMembersIntent) {
           .setTimestamp();
         await welcomeCh.send({ content: `<@${member.id}>`, embeds: [embed] });
       }
+
+      // Modüllere ilet (Anti-Raid, Yeni Hesap Uyarısı, Davet Linki Takibi)
+      await router.dispatchMemberAdd(member, ctx);
     } catch (err) {
       console.log(`⚠️ Yeni üye karşılama uyarısı: ${err.message}`);
     }
   });
 
   // =========================================================================
-  // TÜM ETKİLEŞİMLER: SLASH KOMUTLAR, BUTONLAR, MODALLAR
+  // TÜM ETKİLEŞİMLER: MODÜLER ROUTER + MEVCUT YASAN_* İŞLEYİCİLERİ (HATA KALKANLI!)
   // =========================================================================
   client.on('interactionCreate', async (interaction) => {
-    const { guild, member, user } = interaction;
-    if (!guild || !member) return;
+    try {
+      const { guild, member, user } = interaction;
+      if (!guild || !member) return;
+
+      // Önce yeni izole eklenti modüllerine yönlendir (autocomplete, komut, buton, select, modal)
+      const handledByModule = await router.dispatchInteraction(interaction, ctx);
+      if (handledByModule) return;
 
     // -----------------------------------------------------------------------
     // 1) SLASH KOMUTLAR
@@ -1234,7 +1419,7 @@ function attachListeners(client, hasMembersIntent) {
         }
       }
 
-      // /cekilis-olustur
+      // /cekilis-olustur (Çekiliş 2.0: Rol şartı + 2x Bonus Rolü + deferReply güvenli)
       if (cmd === 'cekilis-olustur') {
         const prize = interaction.options.getString('odul').trim();
         const durationRaw = interaction.options.getString('sure').trim();
@@ -1242,6 +1427,8 @@ function attachListeners(client, hasMembersIntent) {
         const requirement = (interaction.options.getString('sart') || '').trim();
         const targetCh = interaction.options.getChannel('kanal') || findTextChannel(guild, 'cekilisler') || interaction.channel;
         const pingChoice = interaction.options.getString('etiket') || 'giveaway_role';
+        const reqRole = interaction.options.getRole('gerekli_rol');
+        const bonusRole = interaction.options.getRole('bonus_rol');
 
         const durationMs = parseDurationMs(durationRaw);
         if (!durationMs) {
@@ -1252,6 +1439,8 @@ function attachListeners(client, hasMembersIntent) {
           });
         }
 
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
         let pingContent = '🎉 **YENİ ÇEKİLİŞ BAŞLADI!**';
         if (pingChoice === 'everyone') pingContent = '@everyone 🎉 **YENİ ÇEKİLİŞ BAŞLADI!**';
         else if (pingChoice === 'here') pingContent = '@here 🎉 **YENİ ÇEKİLİŞ BAŞLADI!**';
@@ -1260,6 +1449,11 @@ function attachListeners(client, hasMembersIntent) {
           if (r) pingContent = `<@&${r.id}> 🎉 **YENİ ÇEKİLİŞ BAŞLADI!**`;
         }
 
+        const extraReq = [];
+        if (requirement) extraReq.push(requirement);
+        if (reqRole) extraReq.push(`Gerekli Rol: <@&${reqRole.id}>`);
+        if (bonusRole) extraReq.push(`2x Şans Rolü: <@&${bonusRole.id}>`);
+
         const gw = {
           guildId: guild.id,
           channelId: targetCh.id,
@@ -1267,7 +1461,10 @@ function attachListeners(client, hasMembersIntent) {
           hostId: user.id,
           prize,
           winnerCount,
-          requirement,
+          requirement: extraReq.join(' • '),
+          requiredRoleId: reqRole ? reqRole.id : '',
+          bonusRoleId: bonusRole ? bonusRole.id : '',
+          weights: {},
           createdAt: Date.now(),
           endAt: Date.now() + durationMs,
           ended: false,
@@ -1295,10 +1492,7 @@ function attachListeners(client, hasMembersIntent) {
             .setTimestamp()
         );
 
-        return interaction.reply({
-          content: `✅ Çekiliş <#${targetCh.id}> kanalında başlatıldı! *(Mesaj ID: \`${sent.id}\`)*`,
-          flags: MessageFlags.Ephemeral,
-        });
+        return interaction.editReply(`✅ Çekiliş <#${targetCh.id}> kanalında başlatıldı! *(Mesaj ID: \`${sent.id}\`)*`);
       }
 
       // /cekilis-bitir
@@ -1454,7 +1648,7 @@ function attachListeners(client, hasMembersIntent) {
 
       // /radyo-durdur
       if (cmd === 'radyo-durdur') {
-        const stopped = stopRadio(guild.id, () => scheduleCloudBackup(client));
+        const stopped = stopRadio(guild.id, () => scheduleCloudBackup(client), guild);
         if (!stopped) {
           return interaction.reply({
             content: 'ℹ️ Şu an aktif çalan bir radyo yok.',
@@ -1543,7 +1737,7 @@ function attachListeners(client, hasMembersIntent) {
           .setFooter({ text: `Duyuru: ${user.username} • YASAN MT2` })
           .setTimestamp();
 
-        if (gorsel.startsWith('http://') || gorsel.startsWith('https://')) {
+        if (isValidHttpUrl(gorsel)) {
           embed.setImage(gorsel);
         }
 
@@ -1555,11 +1749,9 @@ function attachListeners(client, hasMembersIntent) {
           if (r) pingContent = `<@&${r.id}>`;
         }
 
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
         await targetCh.send({ content: pingContent, embeds: [embed] });
-        return interaction.reply({
-          content: `✅ Duyurun <#${targetCh.id}> kanalında yayınlandı!`,
-          flags: MessageFlags.Ephemeral,
-        });
+        return interaction.editReply(`✅ Duyurun <#${targetCh.id}> kanalında yayınlandı!`);
       }
       return;
     }
@@ -1570,7 +1762,7 @@ function attachListeners(client, hasMembersIntent) {
     if (!interaction.isButton()) return;
     const { customId } = interaction;
 
-    // --- Çekilişe Katıl / Çık Butonu ---
+    // --- Çekilişe Katıl / Çık Butonu (Çekiliş 2.0 + 3sn Timeout & Rate-Limit Korumalı!) ---
     if (customId.startsWith('yasan_gw_join:')) {
       const msgId = customId.split(':')[1];
       const list = loadGiveaways();
@@ -1589,29 +1781,54 @@ function attachListeners(client, hasMembersIntent) {
       }
 
       gw.participants = gw.participants || [];
+      gw.weights = gw.weights || {};
       const alreadyIn = gw.participants.includes(user.id);
+      let bonusNote = '';
+
       if (alreadyIn) {
         gw.participants = gw.participants.filter((id) => id !== user.id);
       } else {
+        if (gw.requiredRoleId && !member.roles.cache.has(gw.requiredRoleId)) {
+          return interaction.reply({
+            content: `❌ Bu çekilişe katılmak için <@&${gw.requiredRoleId}> rolüne sahip olmalısın!`,
+            flags: MessageFlags.Ephemeral,
+          });
+        }
         gw.participants.push(user.id);
+        let weight = 1;
+        if (gw.bonusRoleId && member.roles.cache.has(gw.bonusRoleId)) {
+          weight = 2;
+          bonusNote = ' • ⭐ **Bonus Rol 2x Şans Aktif!**';
+        } else if (!gw.weights[user.id] && getGiveawayTickets(guild.id, user.id) > 0 && consumeGiveawayTicket(guild.id, user.id)) {
+          weight = 2;
+          bonusNote = ' • 🎟️ **Mağaza 2x Şans Biletin Kullanıldı!**';
+        }
+        if (weight > 1) gw.weights[user.id] = weight;
       }
       saveGiveaways(list);
       scheduleCloudBackup(client);
 
-      await interaction.message
-        .edit({ embeds: [buildGiveawayEmbed(gw)], components: [buildGiveawayRow(gw)] })
-        .catch(() => {});
-
-      if (alreadyIn) {
-        return interaction.reply({
-          content: `🚪 **${gw.prize}** çekilişinden ayrıldın.`,
-          flags: MessageFlags.Ephemeral,
-        });
-      }
-      return interaction.reply({
-        content: `🎉 **${gw.prize}** çekilişine başarıyla katıldın! Bol şans 🍀 *(Toplam ${gw.participants.length} katılımcı)*`,
+      // ÖNCE anında cevap ver (3sn Discord timeout asla yaşanmaz!), SONRA mesajı 2.5sn debounce ile güncelle
+      await interaction.reply({
+        content: alreadyIn
+          ? `🚪 **${gw.prize}** çekilişinden ayrıldın.`
+          : `🎉 **${gw.prize}** çekilişine başarıyla katıldın! Bol şans 🍀 *(Toplam ${gw.participants.length} katılımcı)*${bonusNote}`,
         flags: MessageFlags.Ephemeral,
       });
+
+      if (!giveawayEditTimers.has(msgId)) {
+        const t = setTimeout(async () => {
+          giveawayEditTimers.delete(msgId);
+          const latest = loadGiveaways().find((g) => g.messageId === msgId);
+          if (latest && !latest.ended) {
+            await interaction.message
+              .edit({ embeds: [buildGiveawayEmbed(latest)], components: [buildGiveawayRow(latest)] })
+              .catch(() => {});
+          }
+        }, 2500);
+        giveawayEditTimers.set(msgId, t);
+      }
+      return;
     }
 
     // --- Kayıt Butonu 1: Metin2 Nicki ile Kayıt Modalı ---
@@ -1722,6 +1939,11 @@ function attachListeners(client, hasMembersIntent) {
       if (existing) {
         return interaction.reply({ content: `⚠️ Zaten açık bir talebin var: <#${existing.id}>`, flags: MessageFlags.Ephemeral });
       }
+      if (creatingTickets.has(user.id)) {
+        return interaction.reply({ content: '⏳ Talebin oluşturuluyor, lütfen bekle...', flags: MessageFlags.Ephemeral });
+      }
+      creatingTickets.add(user.id);
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
       const ticketCat = guild.channels.cache.find(
         (c) => c.type === ChannelType.GuildCategory && c.name.includes('DESTEK')
@@ -1794,83 +2016,131 @@ function attachListeners(client, hasMembersIntent) {
             .setTimestamp()
         );
 
-        return interaction.reply({ content: `✅ Özel talep kanalın açıldı: <#${ticketCh.id}>`, flags: MessageFlags.Ephemeral });
+        return interaction.editReply(`✅ Özel talep kanalın açıldı: <#${ticketCh.id}>`);
       } catch (err) {
-        return interaction.reply({ content: `❌ Talep açılamadı: ${err.message}`, flags: MessageFlags.Ephemeral });
+        return interaction.editReply(`❌ Talep açılamadı: ${err.message}`);
+      } finally {
+        creatingTickets.delete(user.id);
       }
     }
 
-    // --- Ticket Kapatma ---
+    // --- Ticket Kapatma + Otomatik HTML Döküm (Transcript) Arşivleme ---
     if (customId === 'yasan_ticket_close') {
+      if (!interaction.channel.topic || !interaction.channel.topic.includes('UserID:')) {
+        return interaction.reply({ content: '⚠️ Bu buton sadece destek talebi kanallarında çalışır.', flags: MessageFlags.Ephemeral });
+      }
       const chName = interaction.channel.name;
-      await interaction.reply({ content: '🔒 Talep kapatılıyor, bu kanal **5 saniye** içinde silinecek...' });
-      await sendLog(
-        guild,
-        new EmbedBuilder()
-          .setColor(COLORS.ORANGE)
-          .setTitle('🔒 Talep Kapatıldı')
-          .setDescription(`**Kanal:** \`#${chName}\`\n**Kapatan:** <@${user.id}> (\`${user.tag}\`)`)
-          .setTimestamp()
-      );
+      await interaction.reply({ content: '🔒 Talep kapatılıyor, HTML dökümü `#log-kayitlari` kanalına arşivleniyor (**5 saniye**)...' });
+      try {
+        const html = await analyticsHealthMod.buildTicketTranscriptHtml(interaction.channel);
+        const transcriptFile = new AttachmentBuilder(Buffer.from(html, 'utf8'), { name: `transcript-${chName}.html` });
+        const logCh = findTextChannel(guild, 'log-kayitlari');
+        if (logCh) {
+          await logCh.send({
+            embeds: [
+              new EmbedBuilder()
+                .setColor(COLORS.ORANGE)
+                .setTitle('🔒 Talep Kapatıldı & Arşivlendi')
+                .setDescription(`**Kanal:** \`#${chName}\`\n**Kapatan:** <@${user.id}> (\`${user.tag}\`)\n📄 HTML konuşma dökümü aşağıda eklenmiştir.`)
+                .setTimestamp(),
+            ],
+            files: [transcriptFile],
+          });
+        }
+      } catch (err) {
+        console.log(`⚠️ Ticket transcript uyarısı: ${err.message}`);
+      }
       setTimeout(() => {
         interaction.channel.delete('YASAN MT2 talep kapatıldı').catch(() => {});
       }, 5000);
     }
+    } catch (err) {
+      console.error('🛡️ [Interaction Guard] Hata yakalandı:', err?.stack || err?.message || err);
+      await safeReply(interaction, {
+        content: '❌ İşlem sırasında beklenmeyen bir hata oluştu, lütfen tekrar dene.',
+        flags: MessageFlags.Ephemeral,
+      });
+    }
   });
 
   // =========================================================================
-  // OTOMATİK ÖZEL SES ODASI (➕・Özel Oda Oluştur)
+  // OTOMATİK ÖZEL SES ODASI (➕・Özel Oda Oluştur — Kayıt Kapısı Korumalı!) + SES XP
   // =========================================================================
   client.on('voiceStateUpdate', async (oldState, newState) => {
-    const guild = newState.guild || oldState.guild;
-    if (!guild) return;
+    try {
+      const guild = newState.guild || oldState.guild;
+      if (!guild) return;
 
-    if (newState.channel && newState.channel.name === JOIN_TO_CREATE_CHANNEL_NAME && newState.member) {
-      try {
+      await router.dispatchVoiceState(oldState, newState, ctx);
+
+      if (newState.channel && newState.channel.name === JOIN_TO_CREATE_CHANNEL_NAME && newState.member) {
         const displayName = newState.member.displayName.slice(0, 18);
-        const tempCh = await guild.channels.create({
-          name: `🔊・${displayName} Odası`,
-          type: ChannelType.GuildVoice,
-          parent: newState.channel.parentId,
-          userLimit: 8,
-          permissionOverwrites: [
-            {
-              id: newState.member.id,
-              allow: [
-                PermissionFlagsBits.ManageChannels,
-                PermissionFlagsBits.MoveMembers,
-                PermissionFlagsBits.Connect,
-                PermissionFlagsBits.Speak,
-              ],
-            },
-          ],
-        });
-        tempVoiceChannels.add(tempCh.id);
-        await newState.setChannel(tempCh);
-      } catch (err) {
-        console.log(`⚠️ Özel ses odası oluşturulamadı: ${err.message}`);
+        const tempCh = await createProtectedTempVoice(
+          guild,
+          `🔊・${displayName} Odası`,
+          newState.member.id,
+          8,
+          newState.channel.parentId
+        );
+        if (tempCh) {
+          try {
+            await newState.setChannel(tempCh);
+          } catch {
+            // Kullanıcı taşınamadan çıktıysa boş odayı anında temizle
+            tempVoiceChannels.delete(tempCh.id);
+            getDb().prepare('DELETE FROM temp_voice_channels WHERE channel_id = ?').run(tempCh.id);
+            await tempCh.delete('Kullanıcı taşınamadan ayrıldı').catch(() => {});
+          }
+        }
       }
-    }
 
-    if (oldState.channel && tempVoiceChannels.has(oldState.channel.id) && oldState.channel.members.size === 0) {
-      tempVoiceChannels.delete(oldState.channel.id);
-      await oldState.channel.delete('Geçici özel ses odası boşaldı').catch(() => {});
+      if (oldState.channel && tempVoiceChannels.has(oldState.channel.id) && oldState.channel.members.size === 0) {
+        tempVoiceChannels.delete(oldState.channel.id);
+        getDb().prepare('DELETE FROM temp_voice_channels WHERE channel_id = ?').run(oldState.channel.id);
+        await oldState.channel.delete('Geçici özel ses odası boşaldı').catch(() => {});
+      }
+    } catch (err) {
+      console.log(`⚠️ Ses olayı uyarısı: ${err.message}`);
     }
   });
 }
 
+function buildClientOptions(intents) {
+  return {
+    intents,
+    // Bot-Hosting.net 256 MB RAM limiti için sıkı bellek önbellek koruması
+    makeCache: Options.cacheWithLimits({
+      ...Options.DefaultMakeCacheSettings,
+      MessageManager: 25,
+      ReactionManager: 0,
+      PresenceManager: 0,
+      StageInstanceManager: 0,
+      GuildScheduledEventManager: 10,
+      ThreadManager: 50,
+    }),
+    sweepers: {
+      ...Options.DefaultSweeperSettings,
+      messages: { interval: 300, lifetime: 600 },
+      threads: { interval: 900, lifetime: 1800 },
+    },
+  };
+}
+
 async function startBot() {
-  // Render / cloud sağlık kontrolü için HTTP portunu hemen dinlemeye başla
+  // SQLite veritabanını erken hazırla ve HTTP portunu hemen dinlemeye başla
+  getDb();
   startHttpServer();
 
-  // Önce GuildMembers intent ile dene (otomatik 🔒 Kayıtsız rolü & hoş geldin için); kapalıysa otomatik düş!
-  const fullClient = new Client({
-    intents: [
+  // GuildMessages & GuildScheduledEvents ayrıcalıksızdır (Developer Portal ayarı gerektirmez!)
+  const fullClient = new Client(
+    buildClientOptions([
       GatewayIntentBits.Guilds,
       GatewayIntentBits.GuildVoiceStates,
+      GatewayIntentBits.GuildMessages,
+      GatewayIntentBits.GuildScheduledEvents,
       GatewayIntentBits.GuildMembers,
-    ],
-  });
+    ])
+  );
   activeClient = fullClient;
   attachListeners(fullClient, true);
 
@@ -1880,9 +2150,14 @@ async function startBot() {
     if (/disallowed intent/i.test(err.message || '')) {
       console.log('⚠️ Server Members Intent kapalı görünüyor — yedek modla sorunsuz bağlanılıyor...');
       fullClient.destroy();
-      const basicClient = new Client({
-        intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates],
-      });
+      const basicClient = new Client(
+        buildClientOptions([
+          GatewayIntentBits.Guilds,
+          GatewayIntentBits.GuildVoiceStates,
+          GatewayIntentBits.GuildMessages,
+          GatewayIntentBits.GuildScheduledEvents,
+        ])
+      );
       activeClient = basicClient;
       attachListeners(basicClient, false);
       await basicClient.login(TOKEN);
@@ -1895,9 +2170,12 @@ async function startBot() {
 
 function handleShutdown(signal) {
   console.log(`\n🛑 ${signal} alındı, bot temiz kapatılıyor...`);
+  scheduler.stopAll();
+  router.shutdownAll();
   shutdownAllRadios();
   if (httpServer) httpServer.close();
   if (activeClient) activeClient.destroy();
+  closeDb();
   process.exit(0);
 }
 

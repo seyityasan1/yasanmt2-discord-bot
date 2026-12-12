@@ -3,6 +3,7 @@ const path = require('path');
 const { spawn, execFileSync } = require('child_process');
 const { Readable, PassThrough, Transform } = require('stream');
 const prism = require('prism-media');
+const { Routes } = require('discord.js');
 const {
   joinVoiceChannel,
   createAudioPlayer,
@@ -42,8 +43,10 @@ try {
 // RFC 6716 Opus çoklu kare (40ms/60ms code=1,2,3) paketlerini Discord'un istediği
 // tam 20ms (code=0) tekli Opus karelerine sıfır CPU / sıfır FFmpeg ile böler!
 function readOpusFrameLen(buf, offset) {
+  if (offset >= buf.length) return null;
   const b0 = buf[offset];
   if (b0 < 252) return { len: b0, next: offset + 1 };
+  if (offset + 1 >= buf.length) return null;
   return { len: 4 * buf[offset + 1] + b0, next: offset + 2 };
 }
 
@@ -56,7 +59,7 @@ function splitOpusPacketToSingleFrames(pkt) {
   const singleToc = toc & 0xfc;
   if (code === 1) {
     const dataLen = pkt.length - 1;
-    if (dataLen % 2 !== 0) return [pkt];
+    if (dataLen <= 0 || dataLen % 2 !== 0) return [pkt];
     const half = dataLen / 2;
     return [
       Buffer.concat([Buffer.from([singleToc]), pkt.subarray(1, 1 + half)]),
@@ -64,10 +67,11 @@ function splitOpusPacketToSingleFrames(pkt) {
     ];
   }
   if (code === 2) {
-    const { len: len1, next } = readOpusFrameLen(pkt, 1);
+    const r = readOpusFrameLen(pkt, 1);
+    if (!r || r.next + r.len > pkt.length) return [pkt];
     return [
-      Buffer.concat([Buffer.from([singleToc]), pkt.subarray(next, next + len1)]),
-      Buffer.concat([Buffer.from([singleToc]), pkt.subarray(next + len1)]),
+      Buffer.concat([Buffer.from([singleToc]), pkt.subarray(r.next, r.next + r.len)]),
+      Buffer.concat([Buffer.from([singleToc]), pkt.subarray(r.next + r.len)]),
     ];
   }
 
@@ -91,6 +95,7 @@ function splitOpusPacketToSingleFrames(pkt) {
     }
   }
   const end = pkt.length - padBytes;
+  if (end <= pos) return [pkt];
   const out = [];
 
   if (!vbr) {
@@ -106,13 +111,16 @@ function splitOpusPacketToSingleFrames(pkt) {
   const lengths = [];
   for (let i = 0; i < M - 1; i++) {
     const r = readOpusFrameLen(pkt, pos);
+    if (!r) return [pkt];
     lengths.push(r.len);
     pos = r.next;
   }
   for (let i = 0; i < M - 1; i++) {
+    if (pos + lengths[i] > end) return [pkt];
     out.push(Buffer.concat([Buffer.from([singleToc]), pkt.subarray(pos, pos + lengths[i])]));
     pos += lengths[i];
   }
+  if (pos > end) return [pkt];
   out.push(Buffer.concat([Buffer.from([singleToc]), pkt.subarray(pos, end)]));
   return out;
 }
@@ -243,8 +251,28 @@ function saveRadioConfig(config) {
   }
 }
 
-// Aktif sunucu radyo oturumları (guildId -> session)
+// Aktif sunucu radyo oturumları (guildId -> session) ve yeniden bağlanma zamanlayıcıları
 const sessions = new Map();
+const reconnectTimers = new Map();
+
+function clearGuildReconnectTimer(guildId) {
+  const t = reconnectTimers.get(guildId);
+  if (t) {
+    clearTimeout(t);
+    reconnectTimers.delete(guildId);
+  }
+}
+
+async function setVoiceChannelStatus(guild, channelId, statusText) {
+  try {
+    if (!guild?.client?.rest || !channelId) return;
+    await guild.client.rest.put(Routes.channelVoiceStatus(channelId), {
+      body: { status: statusText ? String(statusText).slice(0, 480) : '' },
+    });
+  } catch {
+    // Yetki veya desteklenmeyen kanalda sessizce geç
+  }
+}
 
 function killFfmpeg(session) {
   if (!session) return;
@@ -325,8 +353,12 @@ async function openAudioStream(urls, abortController) {
   let lastErr = null;
   for (const candidateUrl of urls) {
     try {
+      const combinedSignal =
+        typeof AbortSignal.any === 'function'
+          ? AbortSignal.any([abortController.signal, AbortSignal.timeout(12_000)])
+          : abortController.signal;
       const res = await fetch(candidateUrl, {
-        signal: abortController.signal,
+        signal: combinedSignal,
         redirect: 'follow',
         headers: {
           'User-Agent':
@@ -336,6 +368,7 @@ async function openAudioStream(urls, abortController) {
         },
       });
       if (!res.ok || !res.body) {
+        await res.body?.cancel().catch(() => {});
         lastErr = new Error(`HTTP ${res.status} (${candidateUrl})`);
         console.log(`⚠️ Radyo akış denemesi başarısız: ${lastErr.message}`);
         continue;
@@ -665,7 +698,7 @@ async function startRadio({ guild, channel, stationKey, customUrl, volume = 100,
     }
   });
 
-  // Ses bağlantısı koparsa otomatik kurtar veya yeniden katıl
+  // Ses bağlantısı koparsa otomatik kurtar veya yeniden katıl (izlenen timer + artan bekleme)
   connection.on(VoiceConnectionStatus.Disconnected, async () => {
     if (session.stopped) return;
     try {
@@ -675,27 +708,39 @@ async function startRadio({ guild, channel, stationKey, customUrl, volume = 100,
       ]);
     } catch {
       if (session.stopped) return;
-      console.log(`⚠️ Radyo ses bağlantısı koptu (${guild.name}), 5sn sonra tekrar bağlanılıyor...`);
+      console.log(`⚠️ Radyo ses bağlantısı koptu (${guild.name}), yeniden bağlanılıyor...`);
       stopSessionInternal(guild.id, true);
-      setTimeout(async () => {
-        const cfg = loadRadioConfig()[guild.id];
-        if (!cfg || !cfg.enabled) return;
-        const freshCh = guild.channels.cache.get(cfg.channelId) || (await guild.channels.fetch(cfg.channelId).catch(() => null));
-        if (!freshCh) return;
-        startRadio({
-          guild,
-          channel: freshCh,
-          stationKey: cfg.stationKey === 'custom' ? null : cfg.stationKey,
-          customUrl: cfg.stationKey === 'custom' ? cfg.url : null,
-          volume: cfg.volume,
-          onStateChange,
-        }).catch((e) => console.log(`⚠️ Radyo otomatik yeniden bağlanma hatası: ${e.message}`));
-      }, 5_000);
+      const attemptRejoin = (delayMs) => {
+        clearGuildReconnectTimer(guild.id);
+        const timer = setTimeout(async () => {
+          reconnectTimers.delete(guild.id);
+          const cfg = loadRadioConfig()[guild.id];
+          if (!cfg || !cfg.enabled) return;
+          const freshCh = guild.channels.cache.get(cfg.channelId) || (await guild.channels.fetch(cfg.channelId).catch(() => null));
+          if (!freshCh) return;
+          startRadio({
+            guild,
+            channel: freshCh,
+            stationKey: cfg.stationKey === 'custom' ? null : cfg.stationKey,
+            customUrl: cfg.stationKey === 'custom' ? cfg.url : null,
+            volume: cfg.volume,
+            onStateChange,
+          }).catch((e) => {
+            console.log(`⚠️ Radyo otomatik yeniden bağlanma hatası (${Math.round(delayMs / 1000)}sn): ${e.message}`);
+            attemptRejoin(Math.min(60_000, Math.round(delayMs * 1.8)));
+          });
+        }, delayMs);
+        reconnectTimers.set(guild.id, timer);
+      };
+      attemptRejoin(5_000);
     }
   });
 
-  // Akışı başlat
+  // Akışı başlat ve ses odası canlı durum yazısını güncelle
+  clearGuildReconnectTimer(guild.id);
   await playIntoSession(session);
+  const cleanName = session.stationName.replace(/\s*\([^)]*0 Kasma[^)]*\)/gi, '').trim();
+  setVoiceChannelStatus(guild, channel.id, `📻 ${cleanName} • YASAN MT2`);
 
   // Kalıcı ayar + bulut yedeği
   const cfg = loadRadioConfig();
@@ -717,9 +762,15 @@ async function startRadio({ guild, channel, stationKey, customUrl, volume = 100,
   return session;
 }
 
-function stopRadio(guildId, onStateChange) {
-  const hadSession = sessions.has(guildId);
+function stopRadio(guildId, onStateChange, guild = null) {
+  clearGuildReconnectTimer(guildId);
+  const prev = sessions.get(guildId);
+  const hadSession = Boolean(prev);
+  const prevChannelId = prev?.channelId || loadRadioConfig()[guildId]?.channelId;
   stopSessionInternal(guildId, true);
+  if (guild && prevChannelId) {
+    setVoiceChannelStatus(guild, prevChannelId, '');
+  }
 
   const cfg = loadRadioConfig();
   cfg[guildId] = {
@@ -803,6 +854,9 @@ async function resumeSavedRadios(client, onStateChange) {
 }
 
 function shutdownAllRadios() {
+  for (const guildId of [...reconnectTimers.keys()]) {
+    clearGuildReconnectTimer(guildId);
+  }
   for (const guildId of [...sessions.keys()]) {
     stopSessionInternal(guildId, true);
   }

@@ -537,11 +537,11 @@ async function buildYasanMt2Server(guild) {
         ],
       },
       {
-        id: roleMap.unregistered.id,
+        id: createdRoles.unregistered.id,
         deny: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect, PermissionFlagsBits.Speak],
       },
       {
-        id: roleMap.member.id,
+        id: createdRoles.member.id,
         allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect],
         deny: [
           PermissionFlagsBits.Speak,
@@ -551,17 +551,17 @@ async function buildYasanMt2Server(guild) {
         ],
       },
       {
-        id: roleMap.headmod.id,
+        id: createdRoles.headmod.id,
         allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect],
         deny: [PermissionFlagsBits.Speak, PermissionFlagsBits.Stream],
       },
       {
-        id: roleMap.mod.id,
+        id: createdRoles.mod.id,
         allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect],
         deny: [PermissionFlagsBits.Speak, PermissionFlagsBits.Stream],
       },
       {
-        id: roleMap.music_bot.id,
+        id: createdRoles.music_bot.id,
         allow: [
           PermissionFlagsBits.ViewChannel,
           PermissionFlagsBits.Connect,

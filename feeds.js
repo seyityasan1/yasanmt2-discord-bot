@@ -49,7 +49,12 @@ function decodeXmlEntities(str) {
     .replace(/&quot;/g, '"')
     .replace(/&#39;/g, "'")
     .replace(/&apos;/g, "'")
-    .replace(/&#(\d+);/g, (_, code) => String.fromCharCode(Number(code)))
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => {
+      try { return String.fromCodePoint(parseInt(hex, 16)); } catch { return ''; }
+    })
+    .replace(/&#(\d+);/g, (_, code) => {
+      try { return String.fromCodePoint(Number(code)); } catch { return ''; }
+    })
     .trim();
 }
 
@@ -85,8 +90,15 @@ async function resolveYouTubeChannelId(urlOrId) {
     : `https://www.youtube.com/${raw.startsWith('@') ? raw : '@' + raw}`;
 
   try {
-    const res = await fetch(targetUrl, { headers: DEFAULT_HEADERS, redirect: 'follow' });
-    if (!res.ok) return null;
+    const res = await fetch(targetUrl, {
+      headers: DEFAULT_HEADERS,
+      redirect: 'follow',
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      return null;
+    }
     const html = await res.text();
     const patterns = [
       /"channelId"\s*:\s*"(UC[a-zA-Z0-9_-]{20,})"/,
@@ -114,7 +126,9 @@ async function isYouTubeShort(videoId, title = '') {
       method: 'HEAD',
       headers: DEFAULT_HEADERS,
       redirect: 'manual',
+      signal: AbortSignal.timeout(6_000),
     });
+    await res.body?.cancel().catch(() => {});
     // 200 -> gerçek Shorts, 303/302 -> normal /watch videosuna yönlendirir
     return res.status === 200;
   } catch {
@@ -127,8 +141,9 @@ async function isYouTubeShort(videoId, title = '') {
  */
 async function fetchYouTubeEntries(channelId) {
   const feedUrl = `https://www.youtube.com/feeds/videos.xml?channel_id=${encodeURIComponent(channelId)}`;
-  const res = await fetch(feedUrl, { headers: DEFAULT_HEADERS });
+  const res = await fetch(feedUrl, { headers: DEFAULT_HEADERS, signal: AbortSignal.timeout(10_000) });
   if (!res.ok) {
+    await res.body?.cancel().catch(() => {});
     throw new Error(`YouTube RSS HTTP ${res.status}`);
   }
   const xml = await res.text();
@@ -248,8 +263,11 @@ function parseGenericRssOrAtom(xml) {
  */
 async function fetchInstagramEntries({ rssUrl, handle }) {
   if (rssUrl && rssUrl.startsWith('http')) {
-    const res = await fetch(rssUrl, { headers: DEFAULT_HEADERS });
-    if (!res.ok) throw new Error(`Instagram RSS HTTP ${res.status}`);
+    const res = await fetch(rssUrl, { headers: DEFAULT_HEADERS, signal: AbortSignal.timeout(10_000) });
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      throw new Error(`Instagram RSS HTTP ${res.status}`);
+    }
     const xml = await res.text();
     return { source: 'rss', items: parseGenericRssOrAtom(xml) };
   }
@@ -261,6 +279,7 @@ async function fetchInstagramEntries({ rssUrl, handle }) {
     const res = await fetch(
       `https://www.instagram.com/api/v1/users/web_profile_info/?username=${encodeURIComponent(cleanHandle)}`,
       {
+        signal: AbortSignal.timeout(8_000),
         headers: {
           ...DEFAULT_HEADERS,
           'x-ig-app-id': '936619743392459',
@@ -269,6 +288,7 @@ async function fetchInstagramEntries({ rssUrl, handle }) {
       }
     );
     if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
       return { source: 'blocked', status: res.status, items: [] };
     }
     const json = await res.json();
