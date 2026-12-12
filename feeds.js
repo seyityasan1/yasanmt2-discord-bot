@@ -193,7 +193,7 @@ async function fetchYouTubeEntriesFromHtml(channelId) {
   const results = await Promise.allSettled(
     pages.map(async ({ url, forceShort }) => {
       const res = await fetch(url, {
-        headers: DEFAULT_HEADERS,
+        headers: { ...DEFAULT_HEADERS, 'Cache-Control': 'no-cache', Pragma: 'no-cache' },
         redirect: 'follow',
         signal: AbortSignal.timeout(12_000),
       });
@@ -280,46 +280,63 @@ async function fetchYouTubeEntriesFromHtml(channelId) {
 }
 
 /**
- * 3 Katmanlı Kesintisiz YouTube Video & Shorts Çekici:
- * 1) Resmi channel_id XML RSS (retry ile)
- * 2) Yedek UU playlist_id XML RSS
- * 3) Doğrudan /shorts + /videos HTML ytInitialData (YouTube RSS 503 verse bile çalışır!)
+ * Gerçek Zamanlı Hibrit YouTube Video & Shorts Çekici:
+ * YouTube'un XML RSS önbelleği yeni Shorts'ları 15-45 dk gecikmeli gösterebilir veya 503 verebilir!
+ * Bu yüzden:
+ * 1) Canlı /shorts + /videos HTML taramasını VE resmi XML RSS'i HER KONTROLDE paralel çeker.
+ * 2) İkisini birleştirir (HTML'deki anlık yeni Shorts/videoları 0 gecikmeyle en üste koyar, RSS varsa tarih/açıklama ekler).
+ * 3) Ana RSS 503 verse bile HTML taraması anında yakalar; HTML aksarsa RSS/UU playlist yedeği devreye girer.
  */
 async function fetchYouTubeEntries(channelId) {
   const primaryUrl = `https://www.youtube.com/feeds/videos.xml?channel_id=${encodeURIComponent(channelId)}`;
-  try {
-    const xml = await fetchXmlWithRetry(primaryUrl, 2);
-    const parsed = parseYouTubeAtom(xml);
-    if (parsed.length > 0) return parsed;
-  } catch (err1) {
-    // Katman 2: Uploads playlist RSS (farklı YouTube önbellek rotası)
-    if (channelId.startsWith('UC')) {
-      const playlistUrl = `https://www.youtube.com/feeds/videos.xml?playlist_id=${encodeURIComponent('UU' + channelId.slice(2))}`;
-      try {
-        const xml2 = await fetchXmlWithRetry(playlistUrl, 1);
-        const parsed2 = parseYouTubeAtom(xml2);
-        if (parsed2.length > 0) {
-          console.log(`ℹ️ YouTube ana RSS (${err1.message}) -> Yedek playlist RSS ile ${parsed2.length} video alındı.`);
-          return parsed2;
-        }
-      } catch {}
-    }
 
-    // Katman 3: Doğrudan /shorts + /videos HTML yedeği (HTTP 503'ten tamamen bağımsız!)
+  const [htmlRes, rssRes] = await Promise.allSettled([
+    fetchYouTubeEntriesFromHtml(channelId),
+    fetchXmlWithRetry(primaryUrl, 1).then(parseYouTubeAtom),
+  ]);
+
+  let htmlEntries = htmlRes.status === 'fulfilled' && Array.isArray(htmlRes.value) ? htmlRes.value : [];
+  let rssEntries = rssRes.status === 'fulfilled' && Array.isArray(rssRes.value) ? rssRes.value : [];
+
+  // Ana RSS boşsa veya 503 verdiyse UU playlist RSS yedeğini dene
+  if (rssEntries.length === 0 && channelId.startsWith('UC')) {
     try {
-      const htmlEntries = await fetchYouTubeEntriesFromHtml(channelId);
-      if (htmlEntries.length > 0) {
-        console.log(`ℹ️ YouTube RSS (${err1.message}) -> Yedek canlı kanal taraması ile ${htmlEntries.length} video/Shorts alındı.`);
-        return htmlEntries;
-      }
+      const playlistUrl = `https://www.youtube.com/feeds/videos.xml?playlist_id=${encodeURIComponent('UU' + channelId.slice(2))}`;
+      const xml2 = await fetchXmlWithRetry(playlistUrl, 1);
+      rssEntries = parseYouTubeAtom(xml2);
     } catch {}
-
-    throw err1;
   }
 
-  // Ana RSS boş döndüyse HTML yedeğini dene
-  const fallback = await fetchYouTubeEntriesFromHtml(channelId).catch(() => []);
-  return fallback;
+  if (htmlEntries.length === 0 && rssEntries.length === 0) {
+    const err = rssRes.status === 'rejected' ? rssRes.reason : new Error('YouTube verisi alınamadı');
+    throw err;
+  }
+
+  // Birleştir: önce anlık canlı HTML sırası (en yeni Shorts hemen görünür!), RSS detaylarıyla zenginleştir
+  const rssById = new Map(rssEntries.map((e) => [e.id, e]));
+  const merged = new Map();
+
+  for (const h of htmlEntries) {
+    const r = rssById.get(h.id);
+    merged.set(h.id, {
+      id: h.id,
+      title: (r?.title || h.title || 'Yeni YASAN MT2 Videosu!').trim(),
+      published: r?.published || '',
+      author: r?.author || h.author || 'YASAN MT2',
+      description: r?.description || '',
+      thumbnail: r?.thumbnail || h.thumbnail || `https://i.ytimg.com/vi/${h.id}/hqdefault.jpg`,
+      link: h.isShort || r?.isShort ? `https://www.youtube.com/shorts/${h.id}` : (r?.link || h.link),
+      isShort: Boolean(h.isShort || r?.isShort),
+    });
+  }
+
+  for (const r of rssEntries) {
+    if (!merged.has(r.id)) {
+      merged.set(r.id, r);
+    }
+  }
+
+  return Array.from(merged.values());
 }
 
 function parseYouTubeAtom(xml) {
