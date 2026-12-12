@@ -106,7 +106,7 @@ const YOUTUBE_CHANNEL_ID_ENV = (process.env.YOUTUBE_CHANNEL_ID || '').trim();
 const INSTAGRAM_HANDLE = (process.env.INSTAGRAM_HANDLE || 'yasanmt2').replace(/^@/, '').trim();
 const INSTAGRAM_RSS_URL = (process.env.INSTAGRAM_RSS_URL || '').trim();
 const parsedCheckMin = Number(process.env.CHECK_INTERVAL_MINUTES);
-const CHECK_MINUTES = Number.isFinite(parsedCheckMin) && parsedCheckMin >= 1 ? parsedCheckMin : 3;
+const CHECK_MINUTES = Number.isFinite(parsedCheckMin) && parsedCheckMin >= 1 ? parsedCheckMin : 1.5;
 const HTTP_PORT = Number(process.env.PORT || process.env.WEBHOOK_PORT || 0);
 const WEBHOOK_SECRET = (process.env.WEBHOOK_SECRET || '').trim();
 const BACKUP_MARKER = '📦 [YASAN_BOT_YEDEK]';
@@ -211,8 +211,14 @@ const SLASH_COMMANDS = [
 
   new SlashCommandBuilder()
     .setName('son-videoyu-paylas')
-    .setDescription('YouTube kanalındaki en son videoyu/Shortsu şimdi çekip paylaş (Yetkili)')
-    .setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages),
+    .setDescription('YouTube kanalındaki en son videoyu/Shortsu (veya eksikleri) şimdi paylaş (Yetkili)')
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages)
+    .addBooleanOption((opt) =>
+      opt
+        .setName('eksikleri_tamamla')
+        .setDescription('Son 48 saatte kanalda eksik kalan tüm Shorts/videoları tek seferde tamamla')
+        .setRequired(false)
+    ),
 
   new SlashCommandBuilder()
     .setName('kayit-et')
@@ -358,7 +364,9 @@ const SLASH_COMMANDS = [
 // =========================================================================
 function findTextChannel(guild, keyword) {
   return guild.channels.cache.find(
-    (c) => c.type === ChannelType.GuildText && c.name.includes(keyword)
+    (c) =>
+      (c.type === ChannelType.GuildText || c.type === ChannelType.GuildAnnouncement) &&
+      c.name.includes(keyword)
   );
 }
 
@@ -386,10 +394,7 @@ function extractYouTubeIdFromUrl(url) {
   return null;
 }
 
-async function postYouTubeVideo(guild, { id, title, link, thumbnail, description, isShort }) {
-  const ch = findTextChannel(guild, 'youtube-ve-shorts') || findTextChannel(guild, 'yeni-videolar');
-  if (!ch) return false;
-
+function buildYouTubePostPayload(guild, { id, title, link, thumbnail, description, isShort }) {
   const pingRole = findRoleByName(guild, '📺 Video & Shorts Bildirimi');
   const finalUrl = isShort && id ? `https://www.youtube.com/shorts/${id}` : link;
   const badge = isShort ? '⚡ YENİ YOUTUBE SHORTS YAYINDA!' : '📺 YENİ YOUTUBE VİDEOSU YAYINDA!';
@@ -417,8 +422,141 @@ async function postYouTubeVideo(guild, { id, title, link, thumbnail, description
   );
 
   const pingText = pingRole ? `<@&${pingRole.id}> **${badge}**` : `**${badge}**`;
-  await ch.send({ content: pingText, embeds: [embed], components: [row] });
+  return { content: pingText, embeds: [embed], components: [row] };
+}
+
+async function postYouTubeVideo(guild, item) {
+  const ch = findTextChannel(guild, 'youtube-ve-shorts') || findTextChannel(guild, 'yeni-videolar');
+  if (!ch) return false;
+  await ch.send(buildYouTubePostPayload(guild, item));
   return true;
+}
+
+function extractYouTubeIdsFromMessage(msg) {
+  const ids = new Set();
+  const scanText = (txt) => {
+    if (!txt) return;
+    const rx = /(?:youtube\.com\/(?:shorts|watch\?v=|live)\/|youtu\.be\/|i\.ytimg\.com\/vi\/)([a-zA-Z0-9_-]{11})/g;
+    let m;
+    while ((m = rx.exec(txt)) !== null) ids.add(m[1]);
+  };
+  scanText(msg.content);
+  for (const emb of msg.embeds || []) {
+    scanText(emb.url);
+    scanText(emb.description);
+    scanText(emb.image?.url);
+    scanText(emb.thumbnail?.url);
+  }
+  for (const row of msg.components || []) {
+    for (const comp of row.components || []) {
+      scanText(comp.url);
+    }
+  }
+  return ids;
+}
+
+/**
+ * #youtube-ve-shorts kanalındaki son 30 mesajı tarar:
+ * - Son 48 saatte yüklenip kanalda eksik kalan Shorts/videoları eksiksiz paylaşır (tekrar atmaz!)
+ * - Yanlışlıkla "Video" etiketiyle paylaşılmış Shorts mesajlarını sessizce "Shorts" olarak düzeltir.
+ */
+async function syncRecentMissingYouTube(client, { hoursWindow = 48, maxItems = 6 } = {}) {
+  const state = loadState();
+  let channelId = YOUTUBE_CHANNEL_ID_ENV || state.youtubeChannelId;
+  if (!channelId && YOUTUBE_URL) {
+    channelId = await resolveYouTubeChannelId(YOUTUBE_URL);
+    if (channelId) {
+      state.youtubeChannelId = channelId;
+      saveState(state);
+    }
+  }
+  if (!channelId) return { posted: 0, fixed: 0 };
+
+  const entries = await fetchYouTubeEntries(channelId);
+  if (!entries.length) return { posted: 0, fixed: 0 };
+
+  const cutoffMs = Date.now() - hoursWindow * 60 * 60 * 1000;
+  const recentCandidates = entries
+    .slice(0, maxItems)
+    .filter((e) => {
+      if (!e.published) return true; // HTML fallback tarih içermiyorsa ilk maxItems içinde kalır
+      const ts = Date.parse(e.published);
+      return Number.isFinite(ts) ? ts >= cutoffMs : true;
+    })
+    .reverse(); // Eskiden yeniye sıralı paylaş
+
+  let posted = 0;
+  let fixed = 0;
+  let stateChanged = false;
+
+  for (const [, guild] of client.guilds.cache) {
+    const ch = findTextChannel(guild, 'youtube-ve-shorts') || findTextChannel(guild, 'yeni-videolar');
+    if (!ch) continue;
+
+    const recentMsgs = await ch.messages.fetch({ limit: 30 }).catch(() => null);
+    const postedInChannel = new Map(); // videoId -> msg
+    if (recentMsgs) {
+      for (const [, m] of recentMsgs) {
+        for (const vid of extractYouTubeIdsFromMessage(m)) {
+          if (!postedInChannel.has(vid)) postedInChannel.set(vid, m);
+        }
+      }
+    }
+
+    for (const item of recentCandidates) {
+      const isShort = item.isShort === true || (await isYouTubeShort(item.id, item.title, item.link));
+      const existingMsg = postedInChannel.get(item.id);
+      if (existingMsg) {
+        // Eğer botun kendisi bu Shorts'u yanlışlıkla "VİDEOSU" etiketiyle attıysa yerinde düzelt!
+        if (
+          isShort &&
+          existingMsg.author?.id === client.user?.id &&
+          (existingMsg.content || '').includes('YENİ YOUTUBE VİDEOSU')
+        ) {
+          await existingMsg.edit(buildYouTubePostPayload(guild, { ...item, isShort: true })).catch(() => {});
+          fixed++;
+          console.log(`🔧 Yanlış etiketli Shorts mesajı yerinde düzeltildi: ${item.title}`);
+        }
+        if (!state.postedYouTubeIds.includes(item.id)) {
+          state.postedYouTubeIds.push(item.id);
+          stateChanged = true;
+        }
+        continue;
+      }
+
+      try {
+        const ok = await postYouTubeVideo(guild, { ...item, isShort });
+        if (ok) {
+          posted++;
+          if (!state.postedYouTubeIds.includes(item.id)) {
+            state.postedYouTubeIds.push(item.id);
+            stateChanged = true;
+          }
+          console.log(`🚀 Eksik YouTube ${isShort ? 'Shorts' : 'Video'} tamamlandı: ${item.title}`);
+        }
+      } catch (err) {
+        console.log(`⚠️ Eksik YouTube paylaşım hatası (${guild.name}):`, err.message);
+      }
+    }
+  }
+
+  // Tüm mevcut girişleri de kayıt altına al ki eski 2026-05 videosu yanlışlıkla tetiklenmesin
+  for (const e of entries) {
+    if (!state.postedYouTubeIds.includes(e.id)) {
+      state.postedYouTubeIds.push(e.id);
+      stateChanged = true;
+    }
+  }
+  if (!state.youtubeInitialized) {
+    state.youtubeInitialized = true;
+    stateChanged = true;
+  }
+
+  if (stateChanged) {
+    saveState(state);
+    scheduleCloudBackup(client);
+  }
+  return { posted, fixed };
 }
 
 async function postInstagramItem(guild, { title, link, thumbnail, description, isReel }) {
@@ -542,15 +680,24 @@ async function pollFeeds(client) {
         // Yeni videoları eskiden yeniye doğru paylaş
         const unseen = entries.filter((e) => !state.postedYouTubeIds.includes(e.id)).reverse();
         for (const item of unseen) {
-          const isShort = await isYouTubeShort(item.id, item.title);
+          const isShort = item.isShort === true || (await isYouTubeShort(item.id, item.title, item.link));
+          let sentCount = 0;
           for (const [, guild] of client.guilds.cache) {
-            await postYouTubeVideo(guild, { ...item, isShort }).catch((e) =>
-              console.log(`⚠️ YouTube paylaşım hatası (${guild.name}):`, e.message)
-            );
+            try {
+              const ok = await postYouTubeVideo(guild, { ...item, isShort });
+              if (ok) sentCount++;
+              else console.log(`⚠️ YouTube paylaşım kanalı bulunamadı (${guild.name}): #youtube-ve-shorts`);
+            } catch (e) {
+              console.log(`⚠️ YouTube paylaşım hatası (${guild.name}):`, e.message);
+            }
           }
-          state.postedYouTubeIds.push(item.id);
-          stateChanged = true;
-          console.log(`🚀 Yeni YouTube ${isShort ? 'Shorts' : 'Video'} otomatik paylaşıldı: ${item.title}`);
+          if (sentCount > 0) {
+            state.postedYouTubeIds.push(item.id);
+            stateChanged = true;
+            console.log(`🚀 Yeni YouTube ${isShort ? 'Shorts' : 'Video'} otomatik paylaşıldı: ${item.title}`);
+          } else {
+            console.log(`⚠️ YouTube içeriği hiçbir sunucuda gönderilemedi, sonraki kontrolde tekrar denenecek: ${item.title}`);
+          }
         }
       }
     }
@@ -1139,8 +1286,17 @@ function attachListeners(client, hasMembersIntent) {
     // Tüm yeni eklenti modüllerini başlat (Metin2 TR RSS, YouTube Live, Ses XP, Davet/RAM İzleyici)
     await router.initAll(ctx);
 
+    // Açılışta son 48 saatte eksik kalan veya yanlış etiketlenmiş YouTube Shorts'larını otomatik tamamla
+    syncRecentMissingYouTube(client)
+      .then(({ posted, fixed }) => {
+        if (posted > 0 || fixed > 0) {
+          console.log(`📺 YouTube açılış senkronizasyonu tamamlandı: ${posted} eksik paylaşıldı, ${fixed} etiket düzeltildi.`);
+        }
+      })
+      .catch((err) => console.log(`⚠️ YouTube açılış senkronizasyonu uyarısı: ${err.message}`));
+
     // Feed & Çekiliş zamanlayıcılarını çakışma korumalı scheduler ile başlat
-    scheduler.register('feeds-poll', CHECK_MINUTES * 60 * 1000, () => pollFeeds(client), { runImmediately: true });
+    scheduler.register('feeds-poll', Math.round(CHECK_MINUTES * 60 * 1000), () => pollFeeds(client), { runImmediately: false });
     scheduler.register('giveaways-check', 5000, () => checkExpiredGiveaways(client), { runImmediately: true });
     scheduler.register('pending-announcements-prune', 10 * 60 * 1000, () => {
       const now = Date.now();
@@ -1374,6 +1530,14 @@ function attachListeners(client, hasMembersIntent) {
       if (cmd === 'son-videoyu-paylas') {
         await interaction.deferReply({ flags: MessageFlags.Ephemeral });
         try {
+          const syncMissing = interaction.options.getBoolean('eksikleri_tamamla') || false;
+          if (syncMissing) {
+            const { posted, fixed } = await syncRecentMissingYouTube(client, { hoursWindow: 72, maxItems: 8 });
+            return interaction.editReply(
+              `✅ YouTube senkronizasyonu tamamlandı! **${posted}** eksik video/Shorts paylaşıldı, **${fixed}** etiket düzeltildi.`
+            );
+          }
+
           const st = loadState();
           let chId = YOUTUBE_CHANNEL_ID_ENV || st.youtubeChannelId;
           if (!chId) chId = await resolveYouTubeChannelId(YOUTUBE_URL);
@@ -1388,8 +1552,11 @@ function attachListeners(client, hasMembersIntent) {
             return interaction.editReply('⚠️ YouTube kanalında henüz herkese açık video/Shorts bulunamadı.');
           }
           const latest = entries[0];
-          const isShort = await isYouTubeShort(latest.id, latest.title);
-          await postYouTubeVideo(guild, { ...latest, isShort });
+          const isShort = latest.isShort === true || (await isYouTubeShort(latest.id, latest.title, latest.link));
+          const ok = await postYouTubeVideo(guild, { ...latest, isShort });
+          if (!ok) {
+            return interaction.editReply('❌ `#youtube-ve-shorts` kanalı bulunamadı.');
+          }
           if (!st.postedYouTubeIds.includes(latest.id)) st.postedYouTubeIds.push(latest.id);
           st.youtubeInitialized = true;
           saveState(st);

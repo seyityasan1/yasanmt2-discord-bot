@@ -16,7 +16,11 @@ async function checkYouTubeLive(youtubeUrl) {
   const res = await fetch(liveUrl, {
     signal: AbortSignal.timeout(10_000),
     redirect: 'follow',
-    headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' },
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+      'Accept-Language': 'tr-TR,tr;q=0.9,en;q=0.8',
+      Cookie: 'SOCS=CAI; CONSENT=YES+cb',
+    },
   });
   if (!res.ok) {
     await res.body?.cancel().catch(() => {});

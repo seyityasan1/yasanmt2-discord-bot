@@ -8,7 +8,18 @@ const DEFAULT_HEADERS = {
   'User-Agent':
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
   'Accept-Language': 'tr-TR,tr;q=0.9,en;q=0.8',
+  Cookie: 'SOCS=CAI; CONSENT=YES+cb',
 };
+
+const RSS_HEADERS = {
+  'User-Agent': 'YASANBOT/2.1 (+https://youtube.com/@yasanmt2)',
+  Accept: 'application/atom+xml, application/xml;q=0.9, text/xml;q=0.8, */*;q=0.5',
+  'Accept-Language': 'tr-TR,tr;q=0.9,en;q=0.8',
+};
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
 
 function loadState() {
   try {
@@ -118,9 +129,13 @@ async function resolveYouTubeChannelId(urlOrId) {
 
 /**
  * Bir YouTube videosunun Shorts mu yoksa normal video mu olduğunu kontrol eder.
+ * 1) RSS/HTML linkinde /shorts/ varsa anında true (ek istek yok!)
+ * 2) Başlıkta #shorts / #metin2shorts vb. varsa anında true
+ * 3) Gerekirse EU GDPR çerezli HEAD /shorts/{id} kontrolü yapar
  */
-async function isYouTubeShort(videoId, title = '') {
-  if (/#shorts\b/i.test(title)) return true;
+async function isYouTubeShort(videoId, title = '', link = '') {
+  if (link && /\/shorts\//i.test(link)) return true;
+  if (/#\w*shorts\b/i.test(title)) return true;
   try {
     const res = await fetch(`https://www.youtube.com/shorts/${videoId}`, {
       method: 'HEAD',
@@ -128,26 +143,183 @@ async function isYouTubeShort(videoId, title = '') {
       redirect: 'manual',
       signal: AbortSignal.timeout(6_000),
     });
+    const loc = res.headers.get('location') || '';
     await res.body?.cancel().catch(() => {});
-    // 200 -> gerçek Shorts, 303/302 -> normal /watch videosuna yönlendirir
-    return res.status === 200;
+    if (res.status === 200) return true;
+    if (/\/watch\b/i.test(loc)) return false;
+    return false;
   } catch {
     return false;
   }
 }
 
+async function fetchXmlWithRetry(feedUrl, attempts = 2) {
+  let lastErr = null;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      const res = await fetch(feedUrl, {
+        headers: RSS_HEADERS,
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (res.ok) {
+        return await res.text();
+      }
+      const status = res.status;
+      await res.body?.cancel().catch(() => {});
+      lastErr = new Error(`YouTube RSS HTTP ${status}`);
+      if (status >= 500 || status === 429) {
+        if (i + 1 < attempts) await sleep(1500 * (i + 1));
+        continue;
+      }
+      throw lastErr;
+    } catch (err) {
+      lastErr = err;
+      if (i + 1 < attempts) await sleep(1500 * (i + 1));
+    }
+  }
+  throw lastErr || new Error('YouTube RSS erişilemedi');
+}
+
 /**
- * YouTube resmi XML RSS beslemesini çeker ve en yeni videolardan eskiye sıralı döner.
+ * YouTube RSS 503/429 verirse doğrudan kanalın /shorts ve /videos HTML sayfalarından
+ * ytInitialData JSON'unu okuyarak videoları ve Shorts'ları %100 güvenilir çeker.
+ */
+async function fetchYouTubeEntriesFromHtml(channelId) {
+  const pages = [
+    { url: `https://www.youtube.com/channel/${encodeURIComponent(channelId)}/shorts`, forceShort: true },
+    { url: `https://www.youtube.com/channel/${encodeURIComponent(channelId)}/videos`, forceShort: false },
+  ];
+
+  const results = await Promise.allSettled(
+    pages.map(async ({ url, forceShort }) => {
+      const res = await fetch(url, {
+        headers: DEFAULT_HEADERS,
+        redirect: 'follow',
+        signal: AbortSignal.timeout(12_000),
+      });
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
+        return [];
+      }
+      const html = await res.text();
+      const match = html.match(/var ytInitialData\s*=\s*(\{[\s\S]*?\});<\/script>/);
+      if (!match) return [];
+
+      let data;
+      try {
+        data = JSON.parse(match[1]);
+      } catch {
+        return [];
+      }
+
+      const items = [];
+      function walk(node) {
+        if (!node || typeof node !== 'object') return;
+        if (node.shortsLockupViewModel) {
+          const vm = node.shortsLockupViewModel;
+          const vid = vm.onTap?.innertubeCommand?.reelWatchEndpoint?.videoId;
+          const title = (vm.overlayMetadata?.primaryText?.content || '').trim();
+          if (vid && /^[a-zA-Z0-9_-]{11}$/.test(vid)) {
+            items.push({
+              id: vid,
+              title: title || 'Yeni YASAN MT2 Shorts!',
+              published: '',
+              author: 'YASAN MT2',
+              description: '',
+              thumbnail: `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`,
+              link: `https://www.youtube.com/shorts/${vid}`,
+              isShort: true,
+            });
+          }
+        }
+        if (node.videoRenderer?.videoId) {
+          const vr = node.videoRenderer;
+          const vid = vr.videoId;
+          const title = (
+            vr.title?.runs?.map((r) => r.text).join('') ||
+            vr.title?.simpleText ||
+            ''
+          ).trim();
+          if (vid && /^[a-zA-Z0-9_-]{11}$/.test(vid)) {
+            items.push({
+              id: vid,
+              title: title || 'Yeni YASAN MT2 Videosu!',
+              published: '',
+              author: 'YASAN MT2',
+              description: '',
+              thumbnail: `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`,
+              link: forceShort
+                ? `https://www.youtube.com/shorts/${vid}`
+                : `https://www.youtube.com/watch?v=${vid}`,
+              isShort: Boolean(forceShort),
+            });
+          }
+        }
+        for (const val of Object.values(node)) {
+          if (val && typeof val === 'object') walk(val);
+        }
+      }
+      walk(data);
+      return items;
+    })
+  );
+
+  const byId = new Map();
+  for (const r of results) {
+    if (r.status !== 'fulfilled') continue;
+    for (const item of r.value) {
+      if (!byId.has(item.id)) {
+        byId.set(item.id, item);
+      } else if (item.isShort) {
+        byId.get(item.id).isShort = true;
+        byId.get(item.id).link = `https://www.youtube.com/shorts/${item.id}`;
+      }
+    }
+  }
+  return Array.from(byId.values());
+}
+
+/**
+ * 3 Katmanlı Kesintisiz YouTube Video & Shorts Çekici:
+ * 1) Resmi channel_id XML RSS (retry ile)
+ * 2) Yedek UU playlist_id XML RSS
+ * 3) Doğrudan /shorts + /videos HTML ytInitialData (YouTube RSS 503 verse bile çalışır!)
  */
 async function fetchYouTubeEntries(channelId) {
-  const feedUrl = `https://www.youtube.com/feeds/videos.xml?channel_id=${encodeURIComponent(channelId)}`;
-  const res = await fetch(feedUrl, { headers: DEFAULT_HEADERS, signal: AbortSignal.timeout(10_000) });
-  if (!res.ok) {
-    await res.body?.cancel().catch(() => {});
-    throw new Error(`YouTube RSS HTTP ${res.status}`);
+  const primaryUrl = `https://www.youtube.com/feeds/videos.xml?channel_id=${encodeURIComponent(channelId)}`;
+  try {
+    const xml = await fetchXmlWithRetry(primaryUrl, 2);
+    const parsed = parseYouTubeAtom(xml);
+    if (parsed.length > 0) return parsed;
+  } catch (err1) {
+    // Katman 2: Uploads playlist RSS (farklı YouTube önbellek rotası)
+    if (channelId.startsWith('UC')) {
+      const playlistUrl = `https://www.youtube.com/feeds/videos.xml?playlist_id=${encodeURIComponent('UU' + channelId.slice(2))}`;
+      try {
+        const xml2 = await fetchXmlWithRetry(playlistUrl, 1);
+        const parsed2 = parseYouTubeAtom(xml2);
+        if (parsed2.length > 0) {
+          console.log(`ℹ️ YouTube ana RSS (${err1.message}) -> Yedek playlist RSS ile ${parsed2.length} video alındı.`);
+          return parsed2;
+        }
+      } catch {}
+    }
+
+    // Katman 3: Doğrudan /shorts + /videos HTML yedeği (HTTP 503'ten tamamen bağımsız!)
+    try {
+      const htmlEntries = await fetchYouTubeEntriesFromHtml(channelId);
+      if (htmlEntries.length > 0) {
+        console.log(`ℹ️ YouTube RSS (${err1.message}) -> Yedek canlı kanal taraması ile ${htmlEntries.length} video/Shorts alındı.`);
+        return htmlEntries;
+      }
+    } catch {}
+
+    throw err1;
   }
-  const xml = await res.text();
-  return parseYouTubeAtom(xml);
+
+  // Ana RSS boş döndüyse HTML yedeğini dene
+  const fallback = await fetchYouTubeEntriesFromHtml(channelId).catch(() => []);
+  return fallback;
 }
 
 function parseYouTubeAtom(xml) {
@@ -176,6 +348,7 @@ function parseYouTubeAtom(xml) {
       description,
       thumbnail: thumb,
       link,
+      isShort: /\/shorts\//i.test(link) || /#\w*shorts\b/i.test(title),
     });
   }
   return entries;
@@ -322,6 +495,7 @@ module.exports = {
   resolveYouTubeChannelId,
   isYouTubeShort,
   fetchYouTubeEntries,
+  fetchYouTubeEntriesFromHtml,
   parseYouTubeAtom,
   parseGenericRssOrAtom,
   fetchInstagramEntries,
