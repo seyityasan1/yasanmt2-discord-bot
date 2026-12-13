@@ -83,6 +83,7 @@ const scheduler = new Scheduler();
   require('./src/modules/leveling'),
   require('./src/modules/oxAndRecords'),
   require('./src/modules/youtubeLive'),
+  require('./src/modules/twitchLive'),
   require('./src/modules/clipSubmit'),
   require('./src/modules/radioControl'),
   require('./src/modules/polls'),
