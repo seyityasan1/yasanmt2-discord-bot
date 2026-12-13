@@ -178,9 +178,12 @@ async function pollTwitchLive(ctx) {
 
   let sentCount = 0;
   for (const [, guild] of ctx.client.guilds.cache) {
-    const ch = ctx.findTextChannel(guild, 'duyurular') || ctx.findTextChannel(guild, 'canli-yayinlar');
+    const ch =
+      ctx.findTextChannel(guild, 'canli-yayinlar') ||
+      ctx.findTextChannel(guild, 'canli-yayin') ||
+      ctx.findTextChannel(guild, 'duyurular');
     if (!ch) {
-      console.log(`⚠️ Twitch duyuru kanalı bulunamadı (${guild.name}): #duyurular`);
+      console.log(`⚠️ Twitch canlı yayın kanalı bulunamadı (${guild.name}): #canli-yayinlar`);
       continue;
     }
 
