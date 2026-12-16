@@ -181,6 +181,49 @@ function closeDb() {
   }
 }
 
+function isDbEmpty() {
+  try {
+    const db = getDb();
+    const c1 = db.prepare('SELECT COUNT(*) AS c FROM user_profiles').get()?.c || 0;
+    const c2 = db.prepare('SELECT COUNT(*) AS c FROM kv_store').get()?.c || 0;
+    const c3 = db.prepare('SELECT COUNT(*) AS c FROM posted_m2_news').get()?.c || 0;
+    return c1 === 0 && c2 === 0 && c3 === 0;
+  } catch {
+    return true;
+  }
+}
+
+function exportDbSnapshotBuffer() {
+  try {
+    const db = getDb();
+    try {
+      db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    } catch {}
+    if (!fs.existsSync(DB_PATH)) return null;
+    const buf = fs.readFileSync(DB_PATH);
+    if (buf.length < 100 || buf.length > 7 * 1024 * 1024) return null;
+    return buf;
+  } catch {
+    return null;
+  }
+}
+
+function importDbSnapshotBuffer(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 100) return false;
+  // SQLite dosya başlığını doğrula ("SQLite format 3\0")
+  if (buf.subarray(0, 15).toString('ascii') !== 'SQLite format 3') return false;
+  closeDb();
+  if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+  for (const suffix of ['-wal', '-shm']) {
+    try {
+      if (fs.existsSync(DB_PATH + suffix)) fs.unlinkSync(DB_PATH + suffix);
+    } catch {}
+  }
+  fs.writeFileSync(DB_PATH, buf);
+  getDb();
+  return true;
+}
+
 module.exports = {
   DB_PATH,
   getDb,
@@ -188,4 +231,7 @@ module.exports = {
   getKv,
   setKv,
   closeDb,
+  isDbEmpty,
+  exportDbSnapshotBuffer,
+  importDbSnapshotBuffer,
 };

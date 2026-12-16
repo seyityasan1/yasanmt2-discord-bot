@@ -10,13 +10,17 @@ services:
     envVars:
       - key: NODE_ENV
         value: production
+      - key: NODE_VERSION
+        value: "22"
       - key: DISCORD_TOKEN
         sync: false
       - key: YOUTUBE_URL
         value: https://youtube.com/@yasanmt2
+      - key: TWITCH_USERNAME
+        value: yasanmt2
       - key: INSTAGRAM_HANDLE
         value: yasanmt2
       - key: INSTAGRAM_RSS_URL
         sync: false
       - key: CHECK_INTERVAL_MINUTES
-        value: "3"
+        value: "1"

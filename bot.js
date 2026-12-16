@@ -64,8 +64,14 @@ const {
   shutdownAllRadios,
 } = require('./radio');
 
-// Modüler çekirdek & 11 yeni eklenti modülü (sıfır bozulma izole mimari)
-const { getDb, closeDb } = require('./src/core/db');
+// Modüler çekirdek & 16 eklenti modülü (sıfır bozulma izole mimari)
+const {
+  getDb,
+  closeDb,
+  isDbEmpty,
+  exportDbSnapshotBuffer,
+  importDbSnapshotBuffer,
+} = require('./src/core/db');
 const { installGlobalErrorHandlers, isValidHttpUrl, safeReply } = require('./src/core/guards');
 const { Scheduler } = require('./src/core/scheduler');
 const { ModuleRouter } = require('./src/core/router');
@@ -792,47 +798,65 @@ async function restoreCloudBackup(client) {
     const localGiveaways = loadGiveaways();
     const localState = loadState();
     const localRadio = loadRadioConfig();
+    const dbEmpty = isDbEmpty();
     const needsRestore =
       localGiveaways.length === 0 ||
       !localState.youtubeInitialized ||
       !localState.botAvatarHash ||
-      Object.keys(localRadio).length === 0;
+      Object.keys(localRadio).length === 0 ||
+      dbEmpty;
     if (!needsRestore) return;
 
     const logCh = findBackupChannel(client);
     if (!logCh) return;
 
     const msg = await findBackupMessage(logCh, client.user.id);
-    const att = msg?.attachments?.find((a) => a.name === 'yasan-backup.json') || msg?.attachments?.first();
-    if (!att?.url) return;
-
-    const res = await fetch(att.url);
-    if (!res.ok) return;
-    const backup = await res.json();
+    if (!msg) return;
 
     let restoredParts = [];
-    if (localGiveaways.length === 0 && Array.isArray(backup.giveaways) && backup.giveaways.length > 0) {
-      saveGiveaways(backup.giveaways);
-      restoredParts.push(`${backup.giveaways.length} çekiliş`);
-    }
-    if (backup.feedState && typeof backup.feedState === 'object') {
-      const merged = { ...localState };
-      let updated = false;
-      if (!localState.youtubeInitialized && backup.feedState.youtubeInitialized) {
-        Object.assign(merged, backup.feedState);
-        restoredParts.push('YouTube/IG hafızası');
-        updated = true;
+
+    // 1) JSON yedek (çekilişler, YouTube/IG hafızası, 7/24 radyo ayarı)
+    const att = msg.attachments?.find((a) => a.name === 'yasan-backup.json') || msg.attachments?.first();
+    if (att?.url && (att.name || '').endsWith('.json')) {
+      const res = await fetch(att.url);
+      if (res.ok) {
+        const backup = await res.json();
+        if (localGiveaways.length === 0 && Array.isArray(backup.giveaways) && backup.giveaways.length > 0) {
+          saveGiveaways(backup.giveaways);
+          restoredParts.push(`${backup.giveaways.length} çekiliş`);
+        }
+        if (backup.feedState && typeof backup.feedState === 'object') {
+          const merged = { ...localState };
+          let updated = false;
+          if (!localState.youtubeInitialized && backup.feedState.youtubeInitialized) {
+            Object.assign(merged, backup.feedState);
+            restoredParts.push('YouTube/IG hafızası');
+            updated = true;
+          }
+          if (!localState.botAvatarHash && backup.feedState.botAvatarHash) {
+            merged.botAvatarHash = backup.feedState.botAvatarHash;
+            updated = true;
+          }
+          if (updated) saveState(merged);
+        }
+        if (Object.keys(localRadio).length === 0 && backup.radioConfig && typeof backup.radioConfig === 'object') {
+          saveRadioConfig(backup.radioConfig);
+          if (Object.keys(backup.radioConfig).length > 0) {
+            restoredParts.push('7/24 Radyo ayarı');
+          }
+        }
       }
-      if (!localState.botAvatarHash && backup.feedState.botAvatarHash) {
-        merged.botAvatarHash = backup.feedState.botAvatarHash;
-        updated = true;
-      }
-      if (updated) saveState(merged);
     }
-    if (Object.keys(localRadio).length === 0 && backup.radioConfig && typeof backup.radioConfig === 'object') {
-      saveRadioConfig(backup.radioConfig);
-      if (Object.keys(backup.radioConfig).length > 0) {
-        restoredParts.push('7/24 Radyo ayarı');
+
+    // 2) SQLite veritabanı yedeği (Render geçici diskinde Won, XP, Demirci, Twitch & Haberler kaybolmaz!)
+    const dbAtt = msg.attachments?.find((a) => a.name === 'yasan.db');
+    if (dbEmpty && dbAtt?.url) {
+      const dbRes = await fetch(dbAtt.url);
+      if (dbRes.ok) {
+        const dbBuf = Buffer.from(await dbRes.arrayBuffer());
+        if (importDbSnapshotBuffer(dbBuf)) {
+          restoredParts.push(`SQLite veritabanı (${(dbBuf.length / 1024).toFixed(0)} KB)`);
+        }
       }
     }
 
@@ -882,19 +906,25 @@ async function saveCloudBackupNow(client) {
       feedState: loadState(),
       radioConfig: loadRadioConfig(),
     };
-    const file = new AttachmentBuilder(Buffer.from(JSON.stringify(payload), 'utf8'), {
-      name: 'yasan-backup.json',
-    });
+    const files = [
+      new AttachmentBuilder(Buffer.from(JSON.stringify(payload), 'utf8'), {
+        name: 'yasan-backup.json',
+      }),
+    ];
+    const dbBuf = exportDbSnapshotBuffer();
+    if (dbBuf) {
+      files.push(new AttachmentBuilder(dbBuf, { name: 'yasan.db' }));
+    }
     const activeCount = payload.giveaways.filter((g) => !g.ended).length;
     const content =
-      `${BACKUP_MARKER} Otomatik sistem yedeği — lütfen silmeyin.\n` +
+      `${BACKUP_MARKER} Otomatik sistem yedeği (JSON + SQLite) — lütfen silmeyin.\n` +
       `*(Aktif çekiliş: ${activeCount} • Son güncelleme: <t:${Math.floor(Date.now() / 1000)}:R>)*`;
 
     const existing = await findBackupMessage(logCh, client.user.id);
     if (existing) {
-      await existing.edit({ content, files: [file], attachments: [] });
+      await existing.edit({ content, files, attachments: [] });
     } else {
-      const sent = await logCh.send({ content, files: [file] });
+      const sent = await logCh.send({ content, files });
       await sent.pin().catch(() => {});
     }
   } catch (err) {
@@ -1277,14 +1307,15 @@ function attachListeners(client, hasMembersIntent) {
       }
     } catch {}
 
-    // Render / bulut yedeği geri yükle & profil avatarını kontrol et
+    // Render / bulut yedeği geri yükle (JSON + SQLite) & profil avatarını kontrol et
     await restoreCloudBackup(client);
+    ctx.db = getDb();
     await syncBotAvatar(client);
 
     // 7/24 radyoyu kaldığı yerden devam ettir
     resumeSavedRadios(client, () => scheduleCloudBackup(client)).catch(() => {});
 
-    // Tüm yeni eklenti modüllerini başlat (Metin2 TR RSS, YouTube Live, Ses XP, Davet/RAM İzleyici)
+    // Tüm yeni eklenti modüllerini başlat (Metin2 TR RSS, YouTube Live, Twitch Live, Ses XP, Davet/RAM İzleyici)
     await router.initAll(ctx);
 
     // Açılışta son 48 saatte eksik kalan veya yanlış etiketlenmiş YouTube Shorts'larını otomatik tamamla
@@ -1296,9 +1327,10 @@ function attachListeners(client, hasMembersIntent) {
       })
       .catch((err) => console.log(`⚠️ YouTube açılış senkronizasyonu uyarısı: ${err.message}`));
 
-    // Feed & Çekiliş zamanlayıcılarını çakışma korumalı scheduler ile başlat
+    // Feed, Çekiliş & Periyodik SQLite Bulut Yedekleme zamanlayıcılarını başlat
     scheduler.register('feeds-poll', Math.round(CHECK_MINUTES * 60 * 1000), () => pollFeeds(client), { runImmediately: false });
     scheduler.register('giveaways-check', 5000, () => checkExpiredGiveaways(client), { runImmediately: true });
+    scheduler.register('cloud-backup-periodic', 30 * 60 * 1000, () => saveCloudBackupNow(client), { runImmediately: false });
     scheduler.register('pending-announcements-prune', 10 * 60 * 1000, () => {
       const now = Date.now();
       for (const [k, v] of pendingAnnouncements) {

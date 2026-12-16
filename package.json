@@ -5,7 +5,7 @@
   "main": "bot.js",
   "type": "commonjs",
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=22.13.0"
   },
   "scripts": {
     "setup": "node setup.js",

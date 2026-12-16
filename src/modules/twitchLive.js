@@ -224,6 +224,7 @@ async function pollTwitchLive(ctx) {
   if (sentCount > 0) {
     setKv('last_twitch_stream_id', info.streamId);
     setKv('last_twitch_announced_at', Date.now());
+    if (typeof ctx.scheduleCloudBackup === 'function') ctx.scheduleCloudBackup();
   }
 }
 
