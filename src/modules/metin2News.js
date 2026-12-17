@@ -166,11 +166,23 @@ async function pollMetin2Boards(ctx) {
             ]
           : [];
 
+      let anyPosted = false;
       for (const [, guild] of client.guilds.cache) {
         const ch = await ensureNewsChannel(guild);
         if (ch) {
-          await ch.send({ embeds: [embed], components }).catch(() => {});
+          let content = '';
+          if (board.key === 'happyhour') {
+            const eventRole = guild.roles.cache.find((r) => r.name.includes('Çekiliş & Etkinlik'));
+            content = eventRole
+              ? `<@&${eventRole.id}> 💎 **METİN2 TR MUTLU SAATLER (%EP) KAMPANYASI BAŞLADI!**`
+              : '💎 **METİN2 TR MUTLU SAATLER (%EP) KAMPANYASI BAŞLADI!**';
+          }
+          await ch.send({ content: content || undefined, embeds: [embed], components }).catch(() => {});
+          anyPosted = true;
         }
+      }
+      if (anyPosted && typeof ctx.scheduleCloudBackup === 'function') {
+        ctx.scheduleCloudBackup();
       }
       console.log(`📢 Metin2 TR Resmi [${board.label}] paylaşıldı: ${item.title}`);
     }

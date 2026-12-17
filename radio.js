@@ -143,6 +143,88 @@ class OpusFrameSplitter extends Transform {
   }
 }
 
+const OPUS_TAGS_SIG = Buffer.from('OpusTags');
+
+function parseOpusTagsTrack(buf) {
+  const idx = buf.indexOf(OPUS_TAGS_SIG);
+  if (idx < 0 || idx + 16 > buf.length) return null;
+  let pos = idx + 8;
+  const vendorLen = buf.readUInt32LE(pos);
+  pos += 4;
+  if (vendorLen > 512 || pos + vendorLen + 4 > buf.length) return null;
+  pos += vendorLen;
+  const commentCount = Math.min(32, buf.readUInt32LE(pos));
+  pos += 4;
+
+  let artist = '';
+  let title = '';
+  for (let i = 0; i < commentCount; i++) {
+    if (pos + 4 > buf.length) break;
+    const len = buf.readUInt32LE(pos);
+    pos += 4;
+    if (len > 512 || pos + len > buf.length) break;
+    const entry = buf.subarray(pos, pos + len).toString('utf8').trim();
+    pos += len;
+    const eq = entry.indexOf('=');
+    if (eq <= 0) continue;
+    const k = entry.slice(0, eq).toUpperCase();
+    const v = entry.slice(eq + 1).replace(/[\x00-\x1f]/g, '').trim();
+    if (k === 'ARTIST' && v) artist = v;
+    else if (k === 'TITLE' && v) title = v;
+  }
+
+  let track = '';
+  if (artist && title) {
+    track = title.toLowerCase().includes(artist.toLowerCase()) ? title : `${artist} - ${title}`;
+  } else {
+    track = title || artist;
+  }
+  track = track.replace(/\s+/g, ' ').trim();
+  if (!track || track.length < 3) return null;
+  // Jenerik istasyon kimliklerini şarkı adı sayma
+  if (/^(dance wave!?|dance wave retro!?|r2webstream|live broadcaster|kompresseeritud|radio \d+|nightwave plaza)/i.test(track)) {
+    return null;
+  }
+  return track.slice(0, 110);
+}
+
+// Sıfır CPU: Ogg/Opus akışından yeni şarkı başladığında gelen OpusTags başlığını okur
+class OpusTagsSniffer extends Transform {
+  constructor(onTrack) {
+    super({ highWaterMark: 1 << 17 });
+    this.onTrack = onTrack;
+    this.tail = Buffer.alloc(0);
+    this.capturing = null;
+  }
+  _transform(chunk, _enc, cb) {
+    try {
+      if (this.capturing) {
+        this.capturing = Buffer.concat([this.capturing, chunk]);
+        if (this.capturing.length >= 1536) {
+          const track = parseOpusTagsTrack(this.capturing);
+          this.capturing = null;
+          if (track && this.onTrack) this.onTrack(track);
+        }
+      } else {
+        const hay = this.tail.length ? Buffer.concat([this.tail, chunk]) : chunk;
+        const idx = hay.indexOf(OPUS_TAGS_SIG);
+        if (idx >= 0) {
+          const slice = hay.subarray(idx);
+          if (slice.length >= 1024) {
+            const track = parseOpusTagsTrack(slice);
+            if (track && this.onTrack) this.onTrack(track);
+          } else {
+            this.capturing = Buffer.from(slice);
+          }
+        }
+        this.tail = chunk.length > 16 ? Buffer.from(chunk.subarray(chunk.length - 16)) : Buffer.from(chunk);
+      }
+    } catch {}
+    this.push(chunk);
+    cb();
+  }
+}
+
 const DATA_DIR = path.join(__dirname, 'data');
 const RADIO_FILE = path.join(DATA_DIR, 'radio.json');
 
@@ -507,7 +589,16 @@ async function spawnStreamResource(session) {
     console.log(`⚡ Sıfır-FFmpeg Doğrudan 20ms Opus Akışı (${session.stationName}): HTTP ${res.status} [${contentType || 'audio/ogg'}] — 0 Kasma Modu!`);
 
     const nodeStream = Readable.fromWeb(res.body);
-    const smoothOut = new PassThrough({ highWaterMark: 1 << 17 });
+    const cleanStation = session.stationName.replace(/\s*\([^)]*0 Kasma[^)]*\)/gi, '').trim();
+    const smoothOut = new OpusTagsSniffer((track) => {
+      if (session.stopped || !track || track === session.nowPlaying) return;
+      session.nowPlaying = track;
+      const now = Date.now();
+      if (now - (session.lastStatusUpdateAt || 0) >= 15_000 && session.guild) {
+        session.lastStatusUpdateAt = now;
+        setVoiceChannelStatus(session.guild, session.channelId, `🎵 ${track} • ${cleanStation}`);
+      }
+    });
     const demuxer = new prism.opus.OggDemuxer();
     const splitter = new OpusFrameSplitter();
     session.webStream = nodeStream;
@@ -709,10 +800,13 @@ async function startRadio({ guild, channel, stationKey, customUrl, volume = 100,
   });
 
   const session = {
+    guild,
     guildId: guild.id,
     channelId: channel.id,
     stationKey: customUrl ? 'custom' : preset?.key || 'dancewave',
     stationName,
+    nowPlaying: '',
+    lastStatusUpdateAt: 0,
     url: streamUrl,
     fallbacks,
     directOpus,
@@ -848,6 +942,7 @@ function getRadioStatus(guildId) {
   if (!session) return null;
   return {
     stationName: session.stationName,
+    nowPlaying: session.nowPlaying || '',
     stationKey: session.stationKey,
     url: session.url,
     channelId: session.channelId,

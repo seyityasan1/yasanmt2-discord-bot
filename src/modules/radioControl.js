@@ -20,10 +20,12 @@ function buildPanelEmbed(guildId) {
     .setTitle('🎛️ Tek Tıkla 7/24 Radyo Kontrol Paneli')
     .setDescription(
       (st
-        ? `▶️ **Şu An Çalan:** **${st.stationName}**\n🔊 **Oda:** <#${st.channelId}> • **Motor:** ${st.mode === 'direct-opus' ? '⚡ Sıfır-FFmpeg (0 Kasma)' : '🎛️ FFmpeg'}\n\n`
+        ? `▶️ **İstasyon:** **${st.stationName}**\n` +
+          (st.nowPlaying ? `🎶 **Şu An Çalan:** \`${st.nowPlaying}\`\n` : '') +
+          `🔊 **Oda:** <#${st.channelId}> • **Motor:** ${st.mode === 'direct-opus' ? '⚡ Sıfır-FFmpeg (0 Kasma)' : '🎛️ FFmpeg'}\n\n`
         : '⏹️ **Durum:** Şu an radyo kapalı.\n\n') +
         'Yetkililer aşağıdaki menüden tek tıkla **`🎵・7/24 Müzik`** odasındaki istasyonu değiştirebilir!\n' +
-        '*(0 Kasma etiketli istasyonlar sıfır FFmpeg kullanır ve kesintisiz akar.)*'
+        '*(0 Kasma etiketli istasyonlar sıfır FFmpeg kullanır ve çalan şarkıyı otomatik gösterir.)*'
     )
     .setFooter({ text: 'YASAN BOT • 7/24 Kesintisiz Müzik' })
     .setTimestamp();

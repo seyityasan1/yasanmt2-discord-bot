@@ -63,7 +63,7 @@ module.exports = {
 
     new SlashCommandBuilder()
       .setName('bot-saglik')
-      .setDescription('🩺 Bot-Hosting.net RAM, CPU, SQLite, Ping ve Aktif Modül Sağlık Raporu (Yetkili)')
+      .setDescription('🩺 Render 512MB RAM, SQLite Bulut Yedek, Ping ve Aktif Modül Sağlık Raporu (Yetkili)')
       .setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages),
   ],
 
@@ -72,10 +72,10 @@ module.exports = {
       await syncGuildInvites(guild, ctx.db);
     }
 
-    // Her 10 dakikada bir RAM & davet kontrolü
+    // Her 10 dakikada bir RAM & davet kontrolü (Render Free: 512 MB limit)
     ctx.scheduler.register('health-watchdog', 10 * 60 * 1000, async () => {
       const rssMb = process.memoryUsage().rss / (1024 * 1024);
-      if (rssMb > 215 && !ramAlertSent) {
+      if (rssMb > 420 && !ramAlertSent) {
         ramAlertSent = true;
         for (const [, guild] of ctx.client.guilds.cache) {
           await ctx.sendLog(
@@ -83,11 +83,11 @@ module.exports = {
             new EmbedBuilder()
               .setColor(COLORS.RED)
               .setTitle('⚠️ YASANBOT RAM Uyarısı')
-              .setDescription(`Anlık bellek kullanımı **${rssMb.toFixed(1)} MB / 256 MB** sınırına yaklaştı!`)
+              .setDescription(`Anlık bellek kullanımı **${rssMb.toFixed(1)} MB / 512 MB** sınırına yaklaştı!`)
               .setTimestamp()
           );
         }
-      } else if (rssMb < 180) {
+      } else if (rssMb < 350) {
         ramAlertSent = false;
       }
       for (const [, guild] of ctx.client.guilds.cache) {
@@ -201,14 +201,14 @@ module.exports = {
       const activeGw = loadGiveaways().filter((g) => !g.ended).length;
 
       const embed = new EmbedBuilder()
-        .setColor(Number(rssMb) > 200 ? COLORS.RED : COLORS.GREEN)
+        .setColor(Number(rssMb) > 400 ? COLORS.RED : COLORS.GREEN)
         .setTitle('🩺 YASANBOT Canlı Sistem Sağlık Raporu')
         .setDescription(
-          `• **Durum:** 🟢 Çevrimiçi (Node \`${process.version}\`)\n` +
+          `• **Durum:** 🟢 Çevrimiçi (Render • Node \`${process.version}\`)\n` +
             `• **Discord Ping:** \`${ctx.client.ws.ping} ms\`\n` +
             `• **Çalışma Süresi:** **${upH} sa ${upM} dk**\n` +
-            `• **Bellek (RAM):** **${rssMb} MB** / 256 MB *(Heap: ${heapMb} MB)*\n` +
-            `• **SQLite Veritabanı:** **${dbKb} KB** (\`data/yasan.db\`)\n` +
+            `• **Bellek (RAM):** **${rssMb} MB** / 512 MB *(Heap: ${heapMb} MB)*\n` +
+            `• **SQLite Veritabanı:** **${dbKb} KB** (\`data/yasan.db\` • Bulut Yedekli)\n` +
             `• **Aktif Sistemler:** ${ctx.router.modules.length} modül • ${activeGw} çekiliş • ${getActiveRadioCount()} radyo`
         )
         .setTimestamp();

@@ -76,6 +76,8 @@ const { installGlobalErrorHandlers, isValidHttpUrl, safeReply } = require('./src
 const { Scheduler } = require('./src/core/scheduler');
 const { ModuleRouter } = require('./src/core/router');
 const { getGiveawayTickets, consumeGiveawayTicket } = require('./src/core/profiles');
+const { generateWelcomeCard } = require('./src/core/welcomeCard');
+const serverStatsMod = require('./src/modules/serverStats');
 
 const analyticsHealthMod = require('./src/modules/analyticsHealth');
 const router = new ModuleRouter();
@@ -96,6 +98,7 @@ const scheduler = new Scheduler();
   require('./src/modules/suggestions'),
   require('./src/modules/moderation'),
   require('./src/modules/helpGuide'),
+  serverStatsMod,
   analyticsHealthMod,
 ].forEach((m) => router.register(m));
 
@@ -1379,6 +1382,7 @@ function attachListeners(client, hasMembersIntent) {
       const registerCh = findTextChannel(member.guild, 'kayit-ol');
       const rulesCh = findTextChannel(member.guild, 'kurallar');
       if (welcomeCh) {
+        const files = [];
         const embed = new EmbedBuilder()
           .setColor(COLORS.GOLD)
           .setDescription(
@@ -1390,14 +1394,33 @@ function attachListeners(client, hasMembersIntent) {
           )
           .setFooter({ text: `Sunucumuzda ${member.guild.memberCount}. üyesin!` })
           .setTimestamp();
-        await welcomeCh.send({ content: `<@${member.id}>`, embeds: [embed] });
+
+        try {
+          const cardPng = await generateWelcomeCard({
+            username: member.displayName || member.user.username,
+            avatarUrl: member.user.displayAvatarURL({ extension: 'png', size: 256 }),
+            memberCount: member.guild.memberCount,
+          });
+          files.push(new AttachmentBuilder(cardPng, { name: 'yasan-hosgeldin.png' }));
+          embed.setImage('attachment://yasan-hosgeldin.png');
+        } catch (cardErr) {
+          console.log(`⚠️ Hoş geldin görsel kartı oluşturulamadı: ${cardErr.message}`);
+        }
+
+        await welcomeCh.send({ content: `<@${member.id}>`, embeds: [embed], files });
       }
 
-      // Modüllere ilet (Anti-Raid, Yeni Hesap Uyarısı, Davet Linki Takibi)
+      // Modüllere ilet (Anti-Raid, Yeni Hesap Uyarısı, Davet Linki Takibi, Canlı Üye Sayacı)
       await router.dispatchMemberAdd(member, ctx);
     } catch (err) {
       console.log(`⚠️ Yeni üye karşılama uyarısı: ${err.message}`);
     }
+  });
+
+  // Üye ayrılınca canlı sayaçları güncel tut
+  client.on('guildMemberRemove', async (member) => {
+    if (member.user?.bot) return;
+    await serverStatsMod.syncAllGuildCounters(client, { force: false }).catch(() => {});
   });
 
   // =========================================================================
@@ -1877,6 +1900,7 @@ function attachListeners(client, hasMembersIntent) {
           .setTitle(`📻 Canlı Yayın: ${st.stationName}`)
           .setDescription(
             `🔊 **Ses Odası:** <#${st.channelId}>\n` +
+              (st.nowPlaying ? `🎶 **Şu An Çalan:** \`${st.nowPlaying}\`\n` : '') +
               `🎚️ **Ses:** %${st.volume} • **Motor:** ${st.mode === 'direct-opus' ? '⚡ Sıfır-FFmpeg Opus (0 Kasma)' : '🎛️ FFmpeg'}\n` +
               `📡 **Bağlantı:** \`${st.voiceStatus}\` • **Oynatıcı:** \`${st.playerStatus}\`\n` +
               `⏱️ **Başlangıç:** <t:${startedUnix}:R>\n` +

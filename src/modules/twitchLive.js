@@ -6,6 +6,7 @@ const {
   ActivityType,
 } = require('discord.js');
 const { getKv, setKv } = require('../core/db');
+const { updateTwitchCounter } = require('./serverStats');
 
 const TWITCH_GQL_URL = 'https://gql.twitch.tv/gql';
 const TWITCH_WEB_CLIENT_ID = 'kimne78kx3ncx6brgo4mv6wki5h1ko';
@@ -129,13 +130,63 @@ function updateBotStreamingPresence(client, info) {
   }
 }
 
+async function markPreviousTwitchAlertEnded(client) {
+  const meta = getKv('last_twitch_alert_meta', null);
+  if (!meta || meta.ended || !meta.guildId || !meta.channelId || !meta.messageId) return;
+  try {
+    const guild = client.guilds.cache.get(meta.guildId);
+    const ch = guild?.channels?.cache?.get(meta.channelId);
+    if (!ch) return;
+    const msg = await ch.messages.fetch(meta.messageId).catch(() => null);
+    if (!msg) return;
+    const durMin = Math.max(1, Math.round((Date.now() - (meta.startedAt || Date.now())) / 60000));
+    const h = Math.floor(durMin / 60);
+    const m = durMin % 60;
+    const durText = h > 0 ? `${h} sa ${m} dk` : `${m} dk`;
+
+    const endedEmbed = new EmbedBuilder()
+      .setColor('#475569')
+      .setAuthor({ name: `${meta.displayName || 'YASAN MT2'} • TWITCH YAYINI SONA ERDİ` })
+      .setTitle(`⚫ ${(meta.title || 'YASAN MT2 Canlı Yayını').slice(0, 235)}`)
+      .setURL(meta.channelUrl || 'https://www.twitch.tv/yasanmt2')
+      .setDescription(
+        `🙏 **Yayın sona erdi!** Katılan herkese çok teşekkürler.\n` +
+          `⏱️ **Yayın Süresi:** **${durText}** • Bir sonraki yayında görüşmek üzere!`
+      )
+      .setFooter({ text: `YASAN MT2 • Yayın Bitti • Yayın ID: ${meta.streamId}` })
+      .setTimestamp();
+
+    const row = new ActionRowBuilder().addComponents(
+      new ButtonBuilder()
+        .setLabel('Twitch Kanalı & Tekrarlar')
+        .setEmoji('📺')
+        .setStyle(ButtonStyle.Link)
+        .setURL(meta.channelUrl || 'https://www.twitch.tv/yasanmt2')
+    );
+
+    await msg.edit({
+      content: '⚫ **Twitch yayını sona erdi.** *(Tekrarını ve yeni yayınları kaçırmamak için takip et!)*',
+      embeds: [endedEmbed],
+      components: [row],
+      allowedMentions: { parse: [] },
+    });
+    setKv('last_twitch_alert_meta', { ...meta, ended: true });
+    console.log(`⚫ Twitch yayın kartı sessizce "Yayın Sona Erdi" olarak güncellendi (${durText}).`);
+  } catch {}
+}
+
 async function pollTwitchLive(ctx) {
   const login = parseTwitchLogin(process.env.TWITCH_USERNAME || process.env.TWITCH_URL || 'yasanmt2');
   const info = await checkTwitchLive(login);
   if (!info) return;
 
   updateBotStreamingPresence(ctx.client, info);
-  if (!info.live || !info.streamId) return;
+  updateTwitchCounter(ctx.client, Boolean(info.live)).catch(() => {});
+
+  if (!info.live || !info.streamId) {
+    await markPreviousTwitchAlertEnded(ctx.client);
+    return;
+  }
 
   const lastStreamId = String(getKv('last_twitch_stream_id', ''));
   const lastAnnouncedAt = Number(getKv('last_twitch_announced_at', 0)) || 0;
@@ -208,13 +259,24 @@ async function pollTwitchLive(ctx) {
     }
 
     try {
-      await ch.send({
+      const sentMsg = await ch.send({
         content: `@everyone 🔴 **YASAN TWITCH'TE CANLI YAYINDA!** Hemen yayına gel! 🟣`,
         embeds: [embed],
         components: [row],
         allowedMentions: { parse: ['everyone'] },
       });
       sentCount++;
+      setKv('last_twitch_alert_meta', {
+        guildId: guild.id,
+        channelId: ch.id,
+        messageId: sentMsg.id,
+        streamId: info.streamId,
+        title: info.title,
+        displayName: info.displayName,
+        channelUrl: info.channelUrl,
+        startedAt: info.createdAt ? Date.parse(info.createdAt) || Date.now() : Date.now(),
+        ended: false,
+      });
       console.log(`🟣 Twitch canlı yayını #${ch.name} kanalına @everyone ile duyuruldu: ${info.title} (ID: ${info.streamId})`);
     } catch (err) {
       console.log(`⚠️ Twitch duyuru gönderim hatası (${guild.name}): ${err.message}`);
