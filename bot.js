@@ -1026,6 +1026,21 @@ function startHttpServer() {
   httpServer.listen(HTTP_PORT, '0.0.0.0', () => {
     console.log(`🌐 HTTP Sağlık & Webhook sunucusu aktif: http://0.0.0.0:${HTTP_PORT}/health`);
   });
+
+  // Render Free harici URL self-ping yedeği (her 9 dakikada bir dış HTTPS ucuna hafif yoklama)
+  const externalUrl = (process.env.RENDER_EXTERNAL_URL || '').trim().replace(/\/+$/, '');
+  if (externalUrl) {
+    const keepAliveTimer = setInterval(async () => {
+      try {
+        const res = await fetch(`${externalUrl}/health`, {
+          method: 'HEAD',
+          signal: AbortSignal.timeout(10_000),
+        });
+        await res.body?.cancel().catch(() => {});
+      } catch {}
+    }, 9 * 60 * 1000);
+    if (typeof keepAliveTimer.unref === 'function') keepAliveTimer.unref();
+  }
 }
 
 // =========================================================================
